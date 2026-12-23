@@ -7,6 +7,10 @@ export const LOGIN_BG_ASSET_KEY = 'login_background';
 // Cloudflare D1 の行サイズ上限（Base64 化で約 1.33 倍 = 約 1.0MB）を安全に下回る上限
 export const MAX_LOGIN_BG_BYTES = 750 * 1024; // 750 KiB
 
+// 展開爆弾（巨大解像度によるブラウザメモリ枯渇）を防ぐ寸法・総画素数上限
+export const MAX_LOGIN_BG_DIMENSION = 4096;
+export const MAX_LOGIN_BG_PIXELS = 12_000_000;
+
 export type AllowedLoginBgMime = 'image/png' | 'image/jpeg' | 'image/webp';
 
 const ALLOWED_EXTENSIONS: Record<string, AllowedLoginBgMime> = {
@@ -27,6 +31,8 @@ export interface ValidatedLoginBgUpload {
   mimeType: AllowedLoginBgMime;
   base64: string;
   byteSize: number;
+  width: number;
+  height: number;
   sha256: string;
 }
 
@@ -48,48 +54,338 @@ export class LoginBgValidationError extends Error {
   }
 }
 
-function detectImageMimeFromBytes(bytes: Uint8Array): AllowedLoginBgMime | null {
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
+interface ParsedImageStructure {
+  mimeType: AllowedLoginBgMime;
+  width: number;
+  height: number;
+}
+
+function readU16BE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] << 8) | bytes[offset + 1];
+}
+
+function readU16LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset] | (bytes[offset + 1] << 8);
+}
+
+function readU32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    bytes[offset] +
+    (bytes[offset + 1] << 8) +
+    (bytes[offset + 2] << 16) +
+    ((bytes[offset + 3] << 24) >>> 0)
+  );
+}
+
+function readAscii4(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  );
+}
+
+function assertValidDimensions(width: number, height: number): void {
   if (
-    bytes.byteLength >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
   ) {
-    return 'image/png';
+    throw new LoginBgValidationError('画像の幅・高さが不正です。');
+  }
+  if (width > MAX_LOGIN_BG_DIMENSION || height > MAX_LOGIN_BG_DIMENSION) {
+    throw new LoginBgValidationError(
+      `画像の解像度が大きすぎます（最大 ${MAX_LOGIN_BG_DIMENSION}x${MAX_LOGIN_BG_DIMENSION}px）。`
+    );
+  }
+  if (width * height > MAX_LOGIN_BG_PIXELS) {
+    throw new LoginBgValidationError(
+      `画像の総画素数が上限（${MAX_LOGIN_BG_PIXELS.toLocaleString()} px）を超えています。`
+    );
+  }
+}
+
+function parsePngStructure(bytes: Uint8Array): ParsedImageStructure | null {
+  // PNG 署名: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.byteLength < 8 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return null;
   }
 
-  // JPEG: FF D8 FF
-  if (
-    bytes.byteLength >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  ) {
-    return 'image/jpeg';
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+
+  while (offset + 12 <= bytes.byteLength) {
+    const length = readU32BE(bytes, offset);
+    const type = readAscii4(bytes, offset + 4);
+    if (!/^[A-Za-z]{4}$/.test(type)) {
+      throw new LoginBgValidationError('PNG のチャンク構造が破損しています。');
+    }
+    const dataStart = offset + 8;
+    const chunkEnd = dataStart + length + 4; // data + CRC32
+    if (length > 0x7fffffff || chunkEnd > bytes.byteLength) {
+      throw new LoginBgValidationError('PNG ファイルが途中で切れているか破損しています。');
+    }
+
+    if (!sawIhdr) {
+      if (type !== 'IHDR' || length !== 13) {
+        throw new LoginBgValidationError('PNG の先頭 IHDR チャンクが不正です。');
+      }
+      width = readU32BE(bytes, dataStart);
+      height = readU32BE(bytes, dataStart + 4);
+      sawIhdr = true;
+    } else if (type === 'IDAT') {
+      if (length > 0) sawIdat = true;
+    } else if (type === 'IEND') {
+      if (length !== 0) {
+        throw new LoginBgValidationError('PNG の終端 IEND チャンクが不正です。');
+      }
+      sawIend = true;
+      offset = chunkEnd;
+      break;
+    }
+
+    offset = chunkEnd;
   }
 
-  // WebP: RIFF....WEBP
-  if (
-    bytes.byteLength >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp';
+  if (!sawIhdr || !sawIdat || !sawIend || offset !== bytes.byteLength) {
+    throw new LoginBgValidationError(
+      'PNG のチャンク整合性（IHDR / IDAT / IEND）を確認できませんでした。'
+    );
   }
 
-  return null;
+  assertValidDimensions(width, height);
+  return { mimeType: 'image/png', width, height };
+}
+
+const JPEG_SOF_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+]);
+
+function parseJpegStructure(bytes: Uint8Array): ParsedImageStructure | null {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null;
+  }
+
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawSos = false;
+  let sawEoi = false;
+
+  while (offset < bytes.byteLength) {
+    if (bytes[offset] !== 0xff) {
+      throw new LoginBgValidationError('JPEG のマーカー構造が破損しています。');
+    }
+    while (offset < bytes.byteLength && bytes[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= bytes.byteLength) {
+      throw new LoginBgValidationError('JPEG ファイルが途中で切れています。');
+    }
+    const marker = bytes[offset];
+    offset += 1;
+
+    if (marker === 0xd9) {
+      sawEoi = true;
+      break;
+    }
+    if (marker === 0x00 || marker === 0xd8) {
+      throw new LoginBgValidationError('JPEG のマーカー構造が不正です。');
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+
+    if (offset + 2 > bytes.byteLength) {
+      throw new LoginBgValidationError('JPEG セグメント長が途中で切れています。');
+    }
+    const segLen = readU16BE(bytes, offset);
+    if (segLen < 2 || offset + segLen > bytes.byteLength) {
+      throw new LoginBgValidationError('JPEG セグメント構造が破損しています。');
+    }
+
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 8) {
+        throw new LoginBgValidationError('JPEG フレームヘッダー（SOF）が不正です。');
+      }
+      height = readU16BE(bytes, offset + 3);
+      width = readU16BE(bytes, offset + 5);
+      sawSof = true;
+    }
+
+    offset += segLen;
+
+    if (marker === 0xda) {
+      // SOS（Start of Scan）以降はエントロピー符号化データ。次の非スタッフ/非RSTマーカーまで進める
+      sawSos = true;
+      let foundNextMarker = false;
+      while (offset + 1 < bytes.byteLength) {
+        if (bytes[offset] === 0xff) {
+          let nextIdx = offset + 1;
+          while (nextIdx < bytes.byteLength && bytes[nextIdx] === 0xff) {
+            nextIdx += 1;
+          }
+          if (nextIdx >= bytes.byteLength) break;
+          const nextMarker = bytes[nextIdx];
+          if (nextMarker === 0x00) {
+            offset = nextIdx + 1;
+            continue;
+          }
+          if (nextMarker >= 0xd0 && nextMarker <= 0xd7) {
+            offset = nextIdx + 1;
+            continue;
+          }
+          offset = nextIdx - 1;
+          foundNextMarker = true;
+          break;
+        }
+        offset += 1;
+      }
+      if (!foundNextMarker) {
+        throw new LoginBgValidationError('JPEG の終端（EOI）が見つかりません。');
+      }
+    }
+  }
+
+  if (!sawSof || !sawSos || !sawEoi) {
+    throw new LoginBgValidationError(
+      'JPEG の構造整合性（SOF / SOS / EOI）を確認できませんでした。'
+    );
+  }
+
+  assertValidDimensions(width, height);
+  return { mimeType: 'image/jpeg', width, height };
+}
+
+function parseWebpStructure(bytes: Uint8Array): ParsedImageStructure | null {
+  if (
+    bytes.byteLength < 12 ||
+    readAscii4(bytes, 0) !== 'RIFF' ||
+    readAscii4(bytes, 8) !== 'WEBP'
+  ) {
+    return null;
+  }
+
+  const riffSize = readU32LE(bytes, 4);
+  if (riffSize < 4 || riffSize + 8 !== bytes.byteLength) {
+    throw new LoginBgValidationError(
+      'WebP の RIFF コンテナサイズが実ファイル長と一致しません。'
+    );
+  }
+
+  let offset = 12;
+  let width = 0;
+  let height = 0;
+  let sawDimensions = false;
+  let sawBitstream = false;
+
+  while (offset + 8 <= bytes.byteLength) {
+    const fourcc = readAscii4(bytes, offset);
+    const chunkSize = readU32LE(bytes, offset + 4);
+    const payloadStart = offset + 8;
+    const paddedEnd = payloadStart + chunkSize + (chunkSize & 1);
+    if (payloadStart + chunkSize > bytes.byteLength || paddedEnd > bytes.byteLength) {
+      throw new LoginBgValidationError('WebP のチャンクが途中で切れているか破損しています。');
+    }
+
+    if (fourcc === 'VP8 ') {
+      if (chunkSize < 10) {
+        throw new LoginBgValidationError('WebP (VP8) チャンクが不正です。');
+      }
+      const isKeyframe = (bytes[payloadStart] & 0x01) === 0;
+      const validStartCode =
+        bytes[payloadStart + 3] === 0x9d &&
+        bytes[payloadStart + 4] === 0x01 &&
+        bytes[payloadStart + 5] === 0x2a;
+      if (!isKeyframe || !validStartCode) {
+        throw new LoginBgValidationError('WebP (VP8) キーフレームヘッダーが不正です。');
+      }
+      if (!sawDimensions) {
+        width = readU16LE(bytes, payloadStart + 6) & 0x3fff;
+        height = readU16LE(bytes, payloadStart + 8) & 0x3fff;
+        sawDimensions = true;
+      }
+      sawBitstream = true;
+    } else if (fourcc === 'VP8L') {
+      if (chunkSize < 5 || bytes[payloadStart] !== 0x2f) {
+        throw new LoginBgValidationError('WebP (VP8L) ヘッダーが不正です。');
+      }
+      if (!sawDimensions) {
+        const bits = readU32LE(bytes, payloadStart + 1);
+        width = (bits & 0x3fff) + 1;
+        height = ((bits >>> 14) & 0x3fff) + 1;
+        sawDimensions = true;
+      }
+      sawBitstream = true;
+    } else if (fourcc === 'VP8X') {
+      if (chunkSize < 10) {
+        throw new LoginBgValidationError('WebP (VP8X) ヘッダーが不正です。');
+      }
+      width =
+        1 +
+        (bytes[payloadStart + 4] |
+          (bytes[payloadStart + 5] << 8) |
+          (bytes[payloadStart + 6] << 16));
+      height =
+        1 +
+        (bytes[payloadStart + 7] |
+          (bytes[payloadStart + 8] << 8) |
+          (bytes[payloadStart + 9] << 16));
+      sawDimensions = true;
+    } else if (fourcc === 'ANMF') {
+      sawBitstream = true;
+    }
+
+    offset = paddedEnd;
+  }
+
+  if (offset !== bytes.byteLength || !sawDimensions || !sawBitstream) {
+    throw new LoginBgValidationError(
+      'WebP のチャンク整合性または画像データを確認できませんでした。'
+    );
+  }
+
+  assertValidDimensions(width, height);
+  return { mimeType: 'image/webp', width, height };
+}
+
+function verifyImageBytesStructure(bytes: Uint8Array): ParsedImageStructure {
+  const png = parsePngStructure(bytes);
+  if (png) return png;
+  const jpeg = parseJpegStructure(bytes);
+  if (jpeg) return jpeg;
+  const webp = parseWebpStructure(bytes);
+  if (webp) return webp;
+
+  throw new LoginBgValidationError(
+    '画像データの実体が PNG / JPEG / WebP ではありません（SVG・HTML・破損ファイルは登録できません）。'
+  );
 }
 
 function extractLowerExtension(filename: string | undefined): string | null {
@@ -141,7 +437,7 @@ export async function validateLoginBackgroundFile(
     }
   }
 
-  // 3. 実体バイト列チェック（マジックバイト＋厳密なバイト上限）
+  // 3. 実体バイト列チェック（バイト上限＋コンテナ/チャンク/終端/解像度整合性）
   const ab = await file.arrayBuffer();
   const bytes = new Uint8Array(ab);
   if (bytes.byteLength <= 0) {
@@ -153,20 +449,15 @@ export async function validateLoginBackgroundFile(
     );
   }
 
-  const detectedMime = detectImageMimeFromBytes(bytes);
-  if (!detectedMime) {
-    throw new LoginBgValidationError(
-      '画像データの実体が PNG / JPEG / WebP ではありません（SVG・HTML・破損ファイルは登録できません）。'
-    );
-  }
+  const parsed = verifyImageBytesStructure(bytes);
 
-  if (declaredMime && declaredMime !== detectedMime) {
+  if (declaredMime && declaredMime !== parsed.mimeType) {
     throw new LoginBgValidationError(
       'ファイルの MIME タイプと実際の画像形式が一致しません。'
     );
   }
 
-  if (extExpectedMime && extExpectedMime !== detectedMime) {
+  if (extExpectedMime && extExpectedMime !== parsed.mimeType) {
     throw new LoginBgValidationError(
       'ファイル拡張子と実際の画像形式が一致しません。'
     );
@@ -174,9 +465,11 @@ export async function validateLoginBackgroundFile(
 
   const sha256 = await sha256HexBytes(ab);
   return {
-    mimeType: detectedMime,
+    mimeType: parsed.mimeType,
     base64: bytesToBase64(bytes),
     byteSize: bytes.byteLength,
+    width: parsed.width,
+    height: parsed.height,
     sha256,
   };
 }
@@ -235,8 +528,8 @@ export async function getLoginBackgroundBinary(
     const mime = ALLOWED_DECLARED_MIMES[row.mime_type];
     if (!mime) return null;
     const bytes = base64ToBytes(row.data_base64);
-    const detected = detectImageMimeFromBytes(bytes);
-    if (!detected || detected !== mime) return null;
+    const parsed = verifyImageBytesStructure(bytes);
+    if (parsed.mimeType !== mime) return null;
     return {
       mimeType: mime,
       bytes,

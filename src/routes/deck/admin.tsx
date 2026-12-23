@@ -21,6 +21,7 @@ import {
   getLoginBackgroundMeta,
   LoginBgValidationError,
   MAX_LOGIN_BG_BYTES,
+  MAX_LOGIN_BG_DIMENSION,
   setLoginBackground,
   validateLoginBackgroundFile,
   type LoginBgMeta,
@@ -31,6 +32,88 @@ import { formatShortJst } from '../../utils/time';
 import { DECK_CSS } from './styles';
 
 export const deckAdminRoute = new Hono<AppEnv>();
+
+// リクエスト全体の厳密なバイト上限（Content-Length 欠落・偽装時もストリーミング途中で遮断）
+export const MAX_LOGIN_BG_REQUEST_BYTES = MAX_LOGIN_BG_BYTES + 64 * 1024; // 画像上限 + multipart オーバーヘッド 64 KiB
+export const MAX_ADMIN_FORM_BYTES = 4 * 1024; // ログイン・リセット・ログアウト用の小さなフォーム上限 4 KiB
+
+class BodyTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`リクエストサイズが上限（${Math.floor(maxBytes / 1024)} KB）を超えています。`);
+    this.name = 'BodyTooLargeError';
+  }
+}
+
+async function readBoundedBodyBytes(
+  req: Request,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const clRaw = req.headers.get('content-length');
+  if (clRaw !== null) {
+    const parsed = Number(clRaw.trim());
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > maxBytes) {
+      throw new BodyTooLargeError(maxBytes);
+    }
+  }
+
+  const stream = req.body;
+  if (!stream) {
+    return new Uint8Array(0);
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BodyTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function parseBoundedUrlEncodedForm(
+  req: Request,
+  maxBytes: number
+): Promise<URLSearchParams> {
+  const bytes = await readBoundedBodyBytes(req, maxBytes);
+  const text = new TextDecoder().decode(bytes);
+  return new URLSearchParams(text);
+}
+
+async function parseBoundedMultipartForm(
+  req: Request,
+  maxBytes: number
+): Promise<FormData> {
+  const bytes = await readBoundedBodyBytes(req, maxBytes);
+  const headers = new Headers();
+  const ct = req.headers.get('content-type');
+  if (ct) headers.set('content-type', ct);
+  const boundedReq = new Request(req.url, {
+    method: 'POST',
+    headers,
+    body: bytes,
+  });
+  return boundedReq.formData();
+}
 
 const FAVICON_DATA_URI =
   'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌳</text></svg>';
@@ -313,9 +396,13 @@ const AdminLoginBgPage: FC<{
 
       <section class="admin-card">
         <h2 class="admin-h2">背景画像をアップロード・差し替え</h2>
+        <div role="note" class="admin-alert is-warn">
+          公開範囲の注意: ここで設定した背景画像は、未認証の合言葉入口（<code>/deck</code>）で誰でも閲覧できます。個人情報・機密情報・非公開データを含む画像はアップロードしないでください。
+        </div>
         <p class="admin-help">
           対応形式: <strong>PNG / JPEG / WebP</strong>（最大{' '}
-          <strong class="num">{Math.floor(MAX_LOGIN_BG_BYTES / 1024)} KB</strong>）。
+          <strong class="num">{Math.floor(MAX_LOGIN_BG_BYTES / 1024)} KB</strong>、最大{' '}
+          <strong class="num">{MAX_LOGIN_BG_DIMENSION}px</strong>）。
           SVG・HTML・外部 URL 指定はセキュリティ上登録できません。同一オリジン（<code>/deck/assets/login-bg</code>）から配信されます。
         </p>
 
@@ -404,6 +491,7 @@ const handleAdminLoginGet = async (c: Context<AppEnv>) => {
 };
 
 const handleAdminLoginPost = async (c: Context<AppEnv>) => {
+  // ボディ読み取り前に異オリジンを即座に拒否
   if (!isSameOriginPost(c)) {
     return c.html(<AdminLoginPage error="不正な送信元からのリクエストです。" />, 403);
   }
@@ -420,14 +508,17 @@ const handleAdminLoginPost = async (c: Context<AppEnv>) => {
     );
   }
 
-  let body: Record<string, string | File> = {};
+  let params: URLSearchParams;
   try {
-    body = await c.req.parseBody();
-  } catch {
-    body = {};
+    params = await parseBoundedUrlEncodedForm(c.req.raw, MAX_ADMIN_FORM_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return c.html(<AdminLoginPage error={err.message} />, 413);
+    }
+    return c.html(<AdminLoginPage error="フォームデータの読み取りに失敗しました。" />, 400);
   }
 
-  const candidate = typeof body.admin_secret === 'string' ? body.admin_secret : '';
+  const candidate = params.get('admin_secret') ?? '';
   if (!verifyAdminSecret(c.env, candidate)) {
     const fail = recordAdminLoginFailure(c.env, clientIp);
     if (fail.locked) {
@@ -452,17 +543,27 @@ const handleAdminLoginPost = async (c: Context<AppEnv>) => {
 };
 
 const handleAdminLogoutPost = async (c: Context<AppEnv>) => {
+  // ボディ読み取り前に異オリジンを即座に拒否
+  if (!isSameOriginPost(c)) {
+    return c.text('Forbidden', 403);
+  }
+
   const session = await getActiveAdminSession(c);
   if (!session) {
     return c.html(<AdminLoginPage />, 401);
   }
-  let body: Record<string, string | File> = {};
+
+  let params: URLSearchParams;
   try {
-    body = await c.req.parseBody();
-  } catch {
-    body = {};
+    params = await parseBoundedUrlEncodedForm(c.req.raw, MAX_ADMIN_FORM_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return c.text('Payload Too Large', 413);
+    }
+    return c.text('Bad Request', 400);
   }
-  const csrf = typeof body._csrf === 'string' ? body._csrf : undefined;
+
+  const csrf = params.get('_csrf') ?? undefined;
   if (!verifyAdminOriginAndCsrf(c, session, csrf)) {
     return c.text('Forbidden', 403);
   }
@@ -493,6 +594,11 @@ const handleLoginBgGet = async (c: Context<AppEnv>) => {
 };
 
 const handleLoginBgPost = async (c: Context<AppEnv>) => {
+  // 1. ボディ読み取り前に異オリジンを即座に拒否
+  if (!isSameOriginPost(c)) {
+    return c.text('Forbidden', 403);
+  }
+
   const session = await getActiveAdminSession(c);
   if (!session) return c.html(<AdminLoginPage />, 401);
 
@@ -510,11 +616,23 @@ const handleLoginBgPost = async (c: Context<AppEnv>) => {
     );
   }
 
+  // 2. formData() 前にリクエスト全体の上限を適用（Content-Length 欠落・偽装もストリーミングで遮断）
   let form: FormData;
   try {
-    form = await c.req.formData();
-  } catch {
+    form = await parseBoundedMultipartForm(c.req.raw, MAX_LOGIN_BG_REQUEST_BYTES);
+  } catch (err) {
     const meta = await getLoginBackgroundMeta(c.env.DB);
+    if (err instanceof BodyTooLargeError) {
+      return c.html(
+        <AdminLoginBgPage
+          csrf={session.csrf}
+          meta={meta}
+          bgUrl={buildLoginBgUrl(meta)}
+          error={err.message}
+        />,
+        413
+      );
+    }
     return c.html(
       <AdminLoginBgPage
         csrf={session.csrf}
@@ -576,16 +694,25 @@ const handleLoginBgPost = async (c: Context<AppEnv>) => {
 };
 
 const handleLoginBgResetPost = async (c: Context<AppEnv>) => {
+  // ボディ読み取り前に異オリジンを即座に拒否
+  if (!isSameOriginPost(c)) {
+    return c.text('Forbidden', 403);
+  }
+
   const session = await getActiveAdminSession(c);
   if (!session) return c.html(<AdminLoginPage />, 401);
 
-  let body: Record<string, string | File> = {};
+  let params: URLSearchParams;
   try {
-    body = await c.req.parseBody();
-  } catch {
-    body = {};
+    params = await parseBoundedUrlEncodedForm(c.req.raw, MAX_ADMIN_FORM_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return c.text('Payload Too Large', 413);
+    }
+    return c.text('Bad Request', 400);
   }
-  const csrf = typeof body._csrf === 'string' ? body._csrf : undefined;
+
+  const csrf = params.get('_csrf') ?? undefined;
   if (!verifyAdminOriginAndCsrf(c, session, csrf)) {
     return c.text('Forbidden', 403);
   }

@@ -476,7 +476,7 @@ const handleLoginBackgroundAsset = async (c: Context<AppEnv>) => {
     status: 200,
     headers: {
       'Content-Type': asset.mimeType,
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
     },

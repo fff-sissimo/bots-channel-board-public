@@ -2009,6 +2009,12 @@ dialog.drawer::backdrop {
   border: 1px solid color-mix(in srgb, var(--st-in-progress) 40%, var(--border));
 }
 
+.admin-alert.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
+}
+
 .admin-section-head {
   display: flex;
   align-items: center;

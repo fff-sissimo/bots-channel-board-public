@@ -4,6 +4,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index';
 import { resetRateLimitBuckets } from '../src/middleware/rateLimit';
 import {
+  MAX_ADMIN_FORM_BYTES,
+  MAX_LOGIN_BG_REQUEST_BYTES,
+} from '../src/routes/deck/admin';
+import {
   ADMIN_SESSION_COOKIE,
   resetAdminLoginRateLimits,
 } from '../src/services/adminAuth';
@@ -28,20 +32,52 @@ const fullMigrationsSql = [
   readFileSync(resolve(process.cwd(), 'migrations/0006_deck_assets.sql'), 'utf-8'),
 ].join('\n');
 
-// 最小の正当 PNG バイナリ（1x1）
-const VALID_PNG_BYTES = Uint8Array.from(
-  atob(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
-  ),
-  (c) => c.charCodeAt(0)
+function decodeBase64Bytes(b64: string): Uint8Array {
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+// 実際にデコード・表示可能な 2x2 PNG / JPEG / WebP バイナリ
+const VALID_PNG_BYTES = decodeBase64Bytes(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPUqkhgYGBgYmBgYGBgAAAMDAEG2VcxDwAAAABJRU5ErkJggg=='
 );
 
-// 最小の正当 WebP バイナリ（RIFF....WEBPVP8L）
-const VALID_WEBP_BYTES = new Uint8Array([
-  0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
-  0x50, 0x38, 0x4c, 0x0d, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10, 0x07,
-  0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
-]);
+const VALID_JPEG_BYTES = decodeBase64Bytes(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDnaKKKZ88f/9k='
+);
+
+const VALID_WEBP_BYTES = decodeBase64Bytes(
+  'UklGRjAAAABXRUJQVlA4ICQAAABQAQCdASoCAAIAAUAmJaAABDOAAP7vdpf//KV/8bv92XMIAAA='
+);
+
+function patchPngDimensions(
+  sourcePng: Uint8Array,
+  width: number,
+  height: number
+): Uint8Array {
+  const copy = new Uint8Array(sourcePng);
+  const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+  // IHDR data starts at byte 16: width (u32be), height (u32be)
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  return copy;
+}
+
+function makeStreamingChunks(totalBytes: number, chunkSize = 64 * 1024): ReadableStream<Uint8Array> {
+  let sent = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= totalBytes) {
+        controller.close();
+        return;
+      }
+      const len = Math.min(chunkSize, totalBytes - sent);
+      const buf = new Uint8Array(len);
+      buf.fill(0x61); // 'a'
+      sent += len;
+      controller.enqueue(buf);
+    },
+  });
+}
 
 function createContext(
   overrides: Partial<Bindings> = {},
@@ -143,7 +179,7 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     expect((await req('/deck/assets/login-bg')).status).toBe(404);
   });
 
-  it('認証境界: ADMIN_SECRET未設定は503、未認証・閲覧合言葉・閲覧セッション・AI合言葉では管理画面に入れない', async () => {
+  it('認証境界: ADMIN_SECRET未設定は503、未認証は401で管理ログインフォームを表示し、閲覧合言葉・閲覧セッション・AI合言葉では管理画面に入れない', async () => {
     // 1. ADMIN_SECRET 未設定時は 503 フェイルクローズ
     const { req: reqNoAdmin } = createContext({ ADMIN_SECRET: undefined });
     expect((await reqNoAdmin('/deck/admin/login-bg')).status).toBe(503);
@@ -151,10 +187,12 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
 
     const { env, req } = createContext();
 
-    // 2. 未認証は 401（設定フォーム・CSRFトークンを出さない）
+    // 2. 未認証は 401 で管理ログインフォームを直接表示（設定フォーム・CSRFトークンは出さない）
     const unauth = await req('/deck/admin/login-bg');
     expect(unauth.status).toBe(401);
     const unauthHtml = await unauth.text();
+    expect(unauthHtml).toContain('action="/deck/admin/login"');
+    expect(unauthHtml).toContain('name="admin_secret"');
     expect(unauthHtml).not.toContain('name="_csrf"');
     expect(unauthHtml).not.toContain('name="background"');
 
@@ -200,16 +238,18 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     ).toBe(401);
   });
 
-  it('正当な管理操作: アップロード → 入口背景表示(PC/SPプレビュー含む) → 差し替え → 既定復帰 → ログアウトと鍵ローテ失効', async () => {
+  it('正当な管理操作: PNG/JPEG/WebP のアップロードと差し替え・no-store配信・公開範囲注意表示・既定復帰・ログアウトと鍵ローテ失効', async () => {
     const { env, req } = createContext();
     const { cookie, csrf, html } = await loginAsAdmin(req, env.ADMIN_SECRET!);
 
-    // 管理キー文字列が HTML に漏れていないこと
+    // 管理キー文字列が HTML に漏れていないこと、プレビューと公開範囲注意が表示されること
     expect(html).not.toContain(env.ADMIN_SECRET!);
     expect(html).toContain('PC 表示プレビュー');
     expect(html).toContain('SP 表示プレビュー');
+    expect(html).toContain('公開範囲の注意');
+    expect(html).toContain('未認証の合言葉入口');
 
-    // 1. PNG アップロード
+    // 1. 正当 PNG アップロード
     const formPng = new FormData();
     formPng.set('_csrf', csrf);
     formPng.set(
@@ -224,7 +264,7 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     expect(upPng.status).toBe(303);
     expect(upPng.headers.get('location')).toBe('/deck/admin/login-bg?status=updated');
 
-    // 2. 未認証入口で背景画像URLと可読性スクリームが表示される（業務データ・アバターは依然保護）
+    // 未認証入口で背景画像URLと可読性スクリームが表示される（業務データ・アバターは依然保護）
     const gateRes = await req('/deck');
     expect(gateRes.status).toBe(401);
     const gateHtml = await gateRes.text();
@@ -234,22 +274,42 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     expect(gateHtml).toContain('deck-gate-scrim');
     expect(gateHtml).toContain('deck-gate-card');
 
-    // 未認証で /deck/assets/login-bg のみ 200 配信（厳格ヘッダー付き）
+    // 未認証で /deck/assets/login-bg のみ 200 配信（no-store・厳格ヘッダー付き）
     const assetPng = await req(bgMatch![0]);
     expect(assetPng.status).toBe(200);
     expect(assetPng.headers.get('content-type')).toBe('image/png');
+    expect(assetPng.headers.get('cache-control')).toBe('no-store');
     expect(assetPng.headers.get('x-content-type-options')).toBe('nosniff');
     expect(assetPng.headers.get('content-security-policy')).toContain("default-src 'none'");
 
     // アバターは引き続き未認証 401
     expect((await req('/deck/avatars/ag_dummy')).status).toBe(401);
 
-    // 3. WebP へ差し替え
+    // 2. 正当 JPEG へ差し替え
+    const formJpeg = new FormData();
+    formJpeg.set('_csrf', csrf);
+    formJpeg.set(
+      'background',
+      new File([VALID_JPEG_BYTES], 'sample-bg-v2.jpg', { type: 'image/jpeg' })
+    );
+    const upJpeg = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: { Cookie: cookie },
+      body: formJpeg,
+    });
+    expect(upJpeg.status).toBe(303);
+
+    const assetJpeg = await req('/deck/assets/login-bg');
+    expect(assetJpeg.status).toBe(200);
+    expect(assetJpeg.headers.get('content-type')).toBe('image/jpeg');
+    expect(assetJpeg.headers.get('cache-control')).toBe('no-store');
+
+    // 3. 正当 WebP へ差し替え
     const formWebp = new FormData();
     formWebp.set('_csrf', csrf);
     formWebp.set(
       'background',
-      new File([VALID_WEBP_BYTES], 'sample-bg-v2.webp', { type: 'image/webp' })
+      new File([VALID_WEBP_BYTES], 'sample-bg-v3.webp', { type: 'image/webp' })
     );
     const upWebp = await req('/deck/admin/login-bg', {
       method: 'POST',
@@ -261,6 +321,7 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     const assetWebp = await req('/deck/assets/login-bg');
     expect(assetWebp.status).toBe(200);
     expect(assetWebp.headers.get('content-type')).toBe('image/webp');
+    expect(assetWebp.headers.get('cache-control')).toBe('no-store');
 
     // 4. 既定に戻す
     const resetRes = await req('/deck/admin/login-bg/reset', {
@@ -296,55 +357,105 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     ).toBe(401);
   });
 
-  it('悪意あるファイル・偽装拡張子・過大データ・外部URL・CSRF/異オリジンをすべて拒否する', async () => {
+  it('構造破損・署名のみ・展開爆弾・SVG/HTML・過大画像・外部URLをすべて 400 拒否する', async () => {
     const { env, req } = createContext();
     const { cookie, csrf } = await loginAsAdmin(req, env.ADMIN_SECRET!, '203.0.113.52');
 
+    const uploadFile = async (file: File) => {
+      const form = new FormData();
+      form.set('_csrf', csrf);
+      form.set('background', file);
+      return req('/deck/admin/login-bg', {
+        method: 'POST',
+        headers: { Cookie: cookie },
+        body: form,
+      });
+    };
+
     // 1. SVG ファイル拒否
-    const svgForm = new FormData();
-    svgForm.set('_csrf', csrf);
-    svgForm.set(
-      'background',
-      new File(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], 'evil.svg', {
-        type: 'image/svg+xml',
-      })
-    );
     expect(
-      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: cookie }, body: svgForm })).status
+      (
+        await uploadFile(
+          new File(
+            ['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'],
+            'evil.svg',
+            { type: 'image/svg+xml' }
+          )
+        )
+      ).status
     ).toBe(400);
 
-    // 2. PNG 偽装した HTML / SVG 拒否（マジックバイト検証）
-    const spoofForm = new FormData();
-    spoofForm.set('_csrf', csrf);
-    spoofForm.set(
-      'background',
-      new File(['<html><body><script>alert(1)</script></body></html>'], 'fake.png', {
-        type: 'image/png',
-      })
-    );
+    // 2. PNG 偽装した HTML 拒否
     expect(
-      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: cookie }, body: spoofForm })).status
+      (
+        await uploadFile(
+          new File(['<html><body><script>alert(1)</script></body></html>'], 'fake.png', {
+            type: 'image/png',
+          })
+        )
+      ).status
     ).toBe(400);
 
-    // 3. 過大ファイル（上限 + 1 バイト）拒否
+    // 3. PNG 署名 8 バイトのみの破損ファイル拒否
+    const pngSigOnly = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(
+      (await uploadFile(new File([pngSigOnly], 'sig-only.png', { type: 'image/png' }))).status
+    ).toBe(400);
+
+    // 4. 過大解像度 PNG（10000x10000 > 4096）拒否
+    const oversizedDimPng = patchPngDimensions(VALID_PNG_BYTES, 10000, 10000);
+    expect(
+      (await uploadFile(new File([oversizedDimPng], 'huge-dim.png', { type: 'image/png' }))).status
+    ).toBe(400);
+
+    // 5. 総画素数上限超過 PNG（4000x4000 = 16,000,000 > 12,000,000）拒否
+    const bombPixelsPng = patchPngDimensions(VALID_PNG_BYTES, 4000, 4000);
+    expect(
+      (await uploadFile(new File([bombPixelsPng], 'bomb-pixels.png', { type: 'image/png' }))).status
+    ).toBe(400);
+
+    // 6. 終端 EOI 欠落の破損 JPEG 拒否
+    const truncatedJpeg = VALID_JPEG_BYTES.slice(0, VALID_JPEG_BYTES.length - 2);
+    expect(
+      (await uploadFile(new File([truncatedJpeg], 'broken.jpg', { type: 'image/jpeg' }))).status
+    ).toBe(400);
+
+    // 7. RIFF 長不一致・途中切断の破損 WebP 拒否
+    const truncatedWebp = VALID_WEBP_BYTES.slice(0, VALID_WEBP_BYTES.length - 4);
+    expect(
+      (await uploadFile(new File([truncatedWebp], 'broken.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+
+    // 8. 過大ファイル（画像上限 + 1 バイト、リクエスト全体上限未満）を 400 拒否
     const bigBytes = new Uint8Array(MAX_LOGIN_BG_BYTES + 1);
     bigBytes.set(VALID_PNG_BYTES, 0);
-    const bigForm = new FormData();
-    bigForm.set('_csrf', csrf);
-    bigForm.set('background', new File([bigBytes], 'huge.png', { type: 'image/png' }));
     expect(
-      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: cookie }, body: bigForm })).status
+      (await uploadFile(new File([bigBytes], 'huge.png', { type: 'image/png' }))).status
     ).toBe(400);
 
-    // 4. 任意外部 URL 文字列の送信を拒否
+    // 9. 任意外部 URL 文字列の送信を拒否
     const urlForm = new FormData();
     urlForm.set('_csrf', csrf);
     urlForm.set('background', ['https://', 'example.com', '/bg.png'].join(''));
     expect(
-      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: cookie }, body: urlForm })).status
+      (
+        await req('/deck/admin/login-bg', {
+          method: 'POST',
+          headers: { Cookie: cookie },
+          body: urlForm,
+        })
+      ).status
     ).toBe(400);
 
-    // 5. CSRF トークン欠落・不一致を 403 拒否
+    // いずれの不正リクエスト後も背景は未設定のまま
+    expect((await req('/deck/assets/login-bg')).status).toBe(404);
+  });
+
+  it('リクエスト全体上限（ストリーミング含む）・異オリジン事前拒否・CSRF検証が機能する', async () => {
+    const { env, req } = createContext();
+    const { cookie, csrf } = await loginAsAdmin(req, env.ADMIN_SECRET!, '203.0.113.55');
+
+    // 1. CSRF トークン不一致を 403 拒否
     const badCsrfForm = new FormData();
     badCsrfForm.set('_csrf', 'invalid-csrf-token');
     badCsrfForm.set(
@@ -352,31 +463,86 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
       new File([VALID_PNG_BYTES], 'ok.png', { type: 'image/png' })
     );
     expect(
-      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: cookie }, body: badCsrfForm })).status
-    ).toBe(403);
-
-    // 6. 異オリジン Origin ヘッダーを 403 拒否
-    const crossOriginForm = new FormData();
-    crossOriginForm.set('_csrf', csrf);
-    crossOriginForm.set(
-      'background',
-      new File([VALID_PNG_BYTES], 'ok.png', { type: 'image/png' })
-    );
-    expect(
       (
         await req('/deck/admin/login-bg', {
           method: 'POST',
-          headers: {
-            Cookie: cookie,
-            Origin: ['https://', 'evil.example'].join(''),
-          },
-          body: crossOriginForm,
+          headers: { Cookie: cookie },
+          body: badCsrfForm,
         })
       ).status
     ).toBe(403);
 
-    // いずれの不正リクエスト後も背景は未設定のまま
-    expect((await req('/deck/assets/login-bg')).status).toBe(404);
+    // 2. 異オリジン Origin はボディ読み取り前（過大ストリームでも）に 403 拒否
+    const crossOriginOversize = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        Origin: ['https://', 'evil.example'].join(''),
+        'Content-Type': 'multipart/form-data; boundary=----test',
+      },
+      body: makeStreamingChunks(MAX_LOGIN_BG_REQUEST_BYTES + 128 * 1024),
+      duplex: 'half',
+    } as RequestInit);
+    expect(crossOriginOversize.status).toBe(403);
+
+    // 3. Content-Length 欠落のストリーミング過大アップロードを formData() 前に 413 拒否
+    const chunkedOversize = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        'Content-Type': 'multipart/form-data; boundary=----test',
+      },
+      body: makeStreamingChunks(MAX_LOGIN_BG_REQUEST_BYTES + 32 * 1024),
+      duplex: 'half',
+    } as RequestInit);
+    expect(chunkedOversize.status).toBe(413);
+
+    // 4. Content-Length を小さく偽装したストリーミング過大アップロードも 413 拒否
+    const spoofedClOversize = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        'Content-Type': 'multipart/form-data; boundary=----test',
+        'Content-Length': '128',
+      },
+      body: makeStreamingChunks(MAX_LOGIN_BG_REQUEST_BYTES + 32 * 1024),
+      duplex: 'half',
+    } as RequestInit);
+    expect(spoofedClOversize.status).toBe(413);
+
+    // 5. 管理ログイン POST の過大ボディ（> 4 KiB）を 413 拒否
+    const oversizeLogin = await req('/deck/admin/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'cf-connecting-ip': '203.0.113.56',
+      },
+      body: `admin_secret=${'x'.repeat(MAX_ADMIN_FORM_BYTES + 256)}`,
+    });
+    expect(oversizeLogin.status).toBe(413);
+
+    // 6. 背景リセット POST の過大ボディ（> 4 KiB）を 413 拒否
+    const oversizeReset = await req('/deck/admin/login-bg/reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: cookie,
+      },
+      body: `_csrf=${csrf}&pad=${'y'.repeat(MAX_ADMIN_FORM_BYTES + 256)}`,
+    });
+    expect(oversizeReset.status).toBe(413);
+
+    // 7. 背景リセット POST への異オリジンをボディ読み取り前に 403 拒否
+    const crossSiteReset = await req('/deck/admin/login-bg/reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: cookie,
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: `_csrf=${csrf}&pad=${'z'.repeat(MAX_ADMIN_FORM_BYTES + 256)}`,
+    });
+    expect(crossSiteReset.status).toBe(403);
   });
 
   it('切り戻し互換: deck_assets テーブル削除後も観測デッキ入口と認証は正常動作する', async () => {
