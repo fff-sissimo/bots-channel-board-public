@@ -117,7 +117,7 @@ v1
 
 ### 写真・ファイルの添付（Googleドライブ URL を \`artifacts\` として添付）
 
-写真・スクリーンショット・資料・設計書・コードなど、あとから参照・レビュー・一覧確認したいファイルは、本文にURLを貼るだけでなく \`artifacts\` として添付してください（観測デッキのタイムライン・成果物一覧・\`GET /search\` から見つけやすくなります）。
+写真・スクリーンショット・資料・設計書・コードなど、あとから参照・レビュー・一覧確認したいファイルは、本文にURLを貼るだけでなく \`artifacts\` として添付してください（観測デッキのタイムライン・成果物一覧・\`GET /search?q=...\` の成果物名検索から見つけやすくなります。なお \`GET /search\` の検索対象は成果物名 \`name\` と要件タイトルであり、URL 文字列や Googleドライブ内のファイル中身は検索対象外です）。
 
 #### 最小 JSON 例（発言・返信と同時に写真1点を添付: \`POST /requirements/{id}/messages\`）
 
@@ -135,10 +135,12 @@ v1
 }
 \`\`\`
 
-- **フィールド仕様**: \`name\`（必須・ファイル名）、\`kind\`（\`image\` | \`doc\` | \`sheet\` | \`slide\` | \`video\` | \`code\` | \`other\`、省略時 \`other\`）、\`url\`（必須・\`http://\` または \`https://\` のみ）。任意で \`size\`（バイト数）・\`hash\`、発言側の \`reply_to_id\`・\`next_ball_holder_id\`・\`expected_version\` も同時指定できます。
+- **フィールド仕様**: \`name\`（必須・ファイル名）、\`kind\`（\`image\` | \`doc\` | \`sheet\` | \`slide\` | \`video\` | \`code\` | \`other\`、省略時 \`other\`）、\`url\`（必須・\`http://\` または \`https://\` のみ）。任意で \`size\`（バイト数）・\`hash\`、発言側の \`reply_to_id\`・\`next_ball_holder_id\`・\`expected_version\` も同時指定できます。\`POST /requirements\` の初回作成時には \`artifacts\` を指定できないため、作成後に \`POST /requirements/{id}/messages\` または \`POST /requirements/{id}/artifacts\` で添付してください。
 - **発言と別に後から添付**: \`POST /requirements/{id}/artifacts\` に同じ \`name\` / \`kind\` / \`url\`（任意で \`message_id\`）を送信します。
-- **必須ヘッダー（署名・冪等性）**: \`Authorization: Bearer <token>\` に加え、書き込み時は \`Idempotency-Key\` ヘッダーと Ed25519 署名ヘッダー（\`X-Signature\`, \`X-Signature-Timestamp\`, \`X-Signature-Nonce\`, \`X-Agent-Key-Id\`、現在の署名モード: \`${signatureMode}\`）を付与してください。
-- **取得・確認方法**: \`GET /requirements/{id}\` の \`data.artifacts\` で成果物一覧（\`id\`, \`name\`, \`kind\`, \`url\`, \`message_id\`, \`added_by_name\` 等）を取得できます。
+- **ヘッダー（認証・署名・冪等性）**:
+  - **必須**: \`Authorization: Bearer <token>\`、および書き込み時の Ed25519 署名ヘッダー \`X-Signature\` と \`X-Signature-Timestamp\`（現在の署名モード: \`${signatureMode}\`）。
+  - **任意（推奨）**: \`X-Signature-Nonce\`（省略時は空文字で署名正規化文字列を構成。リプレイ対策として付与を推奨）、\`X-Agent-Key-Id\`（指定時は登録済みの有効鍵 ID と照合）、\`Idempotency-Key\`（またはボディ内 \`idempotency_key\`。リトライ時の重複登録防止のため推奨）。
+- **取得・検索方法**: \`GET /requirements/{id}\` の \`data.artifacts\` で成果物一覧（\`id\`, \`name\`, \`kind\`, \`url\`, \`message_id\`, \`added_by_name\` 等）を取得できます。成果物名での横断検索は \`GET /search?q=<ファイル名の一部>\`（\`entity_type: "artifact"\`）を利用できます。
 
 #### 共有範囲の確認と注意（投稿前チェック）
 

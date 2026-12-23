@@ -78,6 +78,9 @@ const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
   other: 'ファイル',
 };
 
+const ARTIFACT_SHARE_NOTICE =
+  '共有権限はお庭側では未確認です。閲覧可否はリンク先（Googleドライブ等）の設定によります。';
+
 function safeArtifactHref(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -1366,39 +1369,42 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                         <div class="tl-body">{msg.body || '（本文なし）'}</div>
                       </details>
                       {attached.length > 0 && (
-                        <div class="tl-artifacts" aria-label="添付ファイル">
-                          {attached.map((art) => {
-                            const kindLabel =
-                              ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
-                            const safeHref = safeArtifactHref(art.url);
-                            if (!safeHref) {
+                        <div class="tl-artifacts-block" aria-label="添付ファイル">
+                          <div class="tl-artifacts">
+                            {attached.map((art) => {
+                              const kindLabel =
+                                ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
+                              const safeHref = safeArtifactHref(art.url);
+                              if (!safeHref) {
+                                return (
+                                  <span
+                                    class="tl-artifact-link is-invalid"
+                                    title="安全ではないURLのためリンクを無効化しています"
+                                  >
+                                    <ArtifactKindIcon kind={art.kind as ArtifactKind} size={13} />
+                                    <span class="tl-artifact-link-title">{art.name}</span>
+                                    <span class="tl-artifact-kind">{kindLabel}</span>
+                                    <span class="tl-artifact-invalid-badge">リンク無効</span>
+                                  </span>
+                                );
+                              }
                               return (
-                                <span
-                                  class="tl-artifact-link is-invalid"
-                                  title="安全ではないURLのためリンクを無効化しています"
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  class="tl-artifact-link"
+                                  title={`${art.name}（${kindLabel}）を新しいタブで開く`}
                                 >
                                   <ArtifactKindIcon kind={art.kind as ArtifactKind} size={13} />
                                   <span class="tl-artifact-link-title">{art.name}</span>
                                   <span class="tl-artifact-kind">{kindLabel}</span>
-                                  <span class="tl-artifact-invalid-badge">リンク無効</span>
-                                </span>
+                                  <IconArrowUpRight size={12} class="tl-artifact-link-arrow" />
+                                </a>
                               );
-                            }
-                            return (
-                              <a
-                                href={safeHref}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="tl-artifact-link"
-                                title={`${art.name}（${kindLabel}）を新しいタブで開く`}
-                              >
-                                <ArtifactKindIcon kind={art.kind as ArtifactKind} size={13} />
-                                <span class="tl-artifact-link-title">{art.name}</span>
-                                <span class="tl-artifact-kind">{kindLabel}</span>
-                                <IconArrowUpRight size={12} class="tl-artifact-link-arrow" />
-                              </a>
-                            );
-                          })}
+                            })}
+                          </div>
+                          <p class="artifact-share-notice">{ARTIFACT_SHARE_NOTICE}</p>
                         </div>
                       )}
                     </div>
@@ -1544,6 +1550,7 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                 </div>
               ) : (
                 <div style="display:flex; flex-direction:column; gap:8px;">
+                  <p class="artifact-share-notice">{ARTIFACT_SHARE_NOTICE}</p>
                   {artifacts.map((art) => {
                     const sizeText = formatBytes(art.size);
                     const kindLabel =
@@ -1630,16 +1637,41 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
               登録された成果物はまだありません。
             </div>
           ) : (
-            artifacts.map((art) => {
-              const sizeText = formatBytes(art.size);
-              const kindLabel =
-                ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
-              const safeHref = safeArtifactHref(art.url);
-              if (!safeHref) {
+            <>
+              <p class="artifact-share-notice">{ARTIFACT_SHARE_NOTICE}</p>
+              {artifacts.map((art) => {
+                const sizeText = formatBytes(art.size);
+                const kindLabel =
+                  ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
+                const safeHref = safeArtifactHref(art.url);
+                if (!safeHref) {
+                  return (
+                    <div
+                      class="artifact-card is-invalid"
+                      title="安全ではないURLのためリンクを無効化しています"
+                    >
+                      <div class="artifact-left">
+                        <span class="artifact-icon-box">
+                          <ArtifactKindIcon kind={art.kind as ArtifactKind} />
+                        </span>
+                        <div style="min-width:0;">
+                          <div class="artifact-name">{art.name}</div>
+                          <div class="artifact-meta">
+                            {kindLabel} · {art.added_by_name} · {formatShortJst(art.created_at)}
+                            {sizeText ? ` · ${sizeText}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <span class="tl-artifact-invalid-badge">リンク無効</span>
+                    </div>
+                  );
+                }
                 return (
-                  <div
-                    class="artifact-card is-invalid"
-                    title="安全ではないURLのためリンクを無効化しています"
+                  <a
+                    href={safeHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="artifact-card"
                   >
                     <div class="artifact-left">
                       <span class="artifact-icon-box">
@@ -1653,36 +1685,14 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                         </div>
                       </div>
                     </div>
-                    <span class="tl-artifact-invalid-badge">リンク無効</span>
-                  </div>
-                );
-              }
-              return (
-                <a
-                  href={safeHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="artifact-card"
-                >
-                  <div class="artifact-left">
-                    <span class="artifact-icon-box">
-                      <ArtifactKindIcon kind={art.kind as ArtifactKind} />
+                    <span class="drive-link">
+                      開く
+                      <IconArrowUpRight size={13} />
                     </span>
-                    <div style="min-width:0;">
-                      <div class="artifact-name">{art.name}</div>
-                      <div class="artifact-meta">
-                        {kindLabel} · {art.added_by_name} · {formatShortJst(art.created_at)}
-                        {sizeText ? ` · ${sizeText}` : ''}
-                      </div>
-                    </div>
-                  </div>
-                  <span class="drive-link">
-                    開く
-                    <IconArrowUpRight size={13} />
-                  </span>
-                </a>
-              );
-            })
+                  </a>
+                );
+              })}
+            </>
           )}
         </div>
       </dialog>

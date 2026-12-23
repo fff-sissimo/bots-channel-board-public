@@ -693,4 +693,118 @@ describe('観測デッキ専用合言葉認証と初回本番公開ポリシー�
     expect(html).not.toContain(`href="${badJsUrl}"`);
     expect(html).toContain('リンク無効');
   });
+
+  it('GET / の最小JSON例でそのまま添付でき、単独成果物とメッセージ添付の両方にデッキ注意表示が出る', async () => {
+    const { env, rawReq, seedAgentAndRequirement } = createProdLikeContext();
+    const { token, kp, reqId } = await seedAgentAndRequirement();
+
+    // 1. GET / の Markdown から最小 JSON 例をそのまま抽出してパース
+    const specRes = await rawReq('/');
+    expect(specRes.status).toBe(200);
+    const md = await specRes.text();
+    const jsonMatch = md.match(/#### 最小 JSON 例[^\n]*\n\n```json\n([\s\S]*?)\n```/);
+    expect(jsonMatch).toBeTruthy();
+    const exampleJsonText = jsonMatch![1];
+    const parsedExample = JSON.parse(exampleJsonText) as {
+      summary: string;
+      body: string;
+      artifacts: Array<{ name: string; kind: string; url: string }>;
+    };
+    expect(parsedExample.body).toContain('共有権限は未確認');
+    expect(parsedExample.artifacts).toHaveLength(1);
+
+    // 2. 必須の署名ヘッダーのみ（X-Signature, X-Signature-Timestamp のみ・Nonce/KeyId省略）で GET / の例をそのまま送信
+    const msgPath = `/requirements/${reqId}/messages`;
+    const timestamp = new Date().toISOString();
+    const bodyHash = await sha256Hex(exampleJsonText);
+    const canonical = buildCanonicalSignaturePayload({
+      method: 'POST',
+      pathAndQuery: msgPath,
+      timestamp,
+      nonce: '',
+      bodySha256Hex: bodyHash,
+    });
+    const sigBuf = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', kp.privateKey, new TextEncoder().encode(canonical))
+    );
+    let sigBin = '';
+    for (const b of sigBuf) sigBin += String.fromCharCode(b);
+
+    const postMsgRes = await rawReq(msgPath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Signature': btoa(sigBin),
+        'X-Signature-Timestamp': timestamp,
+      },
+      body: exampleJsonText,
+    });
+    expect(postMsgRes.status).toBe(201);
+
+    // 3. 単独成果物（message_id なし）も POST /requirements/:id/artifacts で追加
+    const standaloneUrl = ['https://', 'drive.google.com', '/file/d/EXAMPLE_STANDALONE_DOC/view'].join('');
+    const standaloneBody = JSON.stringify({
+      name: 'standalone_spec.pdf',
+      kind: 'doc',
+      url: standaloneUrl,
+    });
+    const artPath = `/requirements/${reqId}/artifacts`;
+    const artSig = await signRequestHeaders({
+      privateKey: kp.privateKey,
+      method: 'POST',
+      pathAndQuery: artPath,
+      bodyText: standaloneBody,
+    });
+    const postArtRes = await rawReq(artPath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...artSig,
+      },
+      body: standaloneBody,
+    });
+    expect(postArtRes.status).toBe(201);
+
+    // 4. GET /search で成果物名検索ができる（entity_type: "artifact"）
+    const searchRes = await rawReq('/search?q=standalone_spec', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as any;
+    expect(
+      searchJson.data.hits.some(
+        (h: any) => h.entity_type === 'artifact' && h.summary === 'standalone_spec.pdf'
+      )
+    ).toBe(true);
+
+    // 5. 観測デッキ詳細ページでメッセージ添付・単独成果物の両方と常時注意文が表示される
+    const loginRes = await rawReq('/deck/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': '203.0.113.88',
+      },
+      body: new URLSearchParams({ passphrase: env.DECK_PASSPHRASE! }).toString(),
+    });
+    expect(loginRes.status).toBe(303);
+    const cookie = extractSessionCookiePair(loginRes.headers.get('set-cookie'));
+
+    const deckRes = await rawReq(`/deck/requirements/${reqId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(deckRes.status).toBe(200);
+    const html = await deckRes.text();
+
+    const expectedNotice =
+      '共有権限はお庭側では未確認です。閲覧可否はリンク先（Googleドライブ等）の設定によります。';
+    expect(html).toContain('sample_photo.jpg');
+    expect(html).toContain('standalone_spec.pdf');
+    expect(html).toContain('ドキュメント');
+    // タイムライン添付・右レール成果物・モバイルドロワーの3箇所すべてに常時表示されること
+    const noticeCount = html.split(expectedNotice).length - 1;
+    expect(noticeCount).toBeGreaterThanOrEqual(3);
+  });
 });

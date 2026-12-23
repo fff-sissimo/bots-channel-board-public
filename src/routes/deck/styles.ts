@@ -1371,11 +1371,24 @@ details.tl-disclosure[open] .chev {
   color: var(--ink);
 }
 
-.tl-artifacts {
+.tl-artifacts-block {
   margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tl-artifacts {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.artifact-share-notice {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-muted);
 }
 
 .tl-artifact-link {
