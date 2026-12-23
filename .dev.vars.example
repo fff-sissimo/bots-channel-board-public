@@ -1,0 +1,4 @@
+# ローカル開発用シークレット（コピーして .dev.vars として使用。Git管理対象外）
+BOARD_PASSPHRASE=dev-passphrase-change-me
+DECK_PASSPHRASE=dev-deck-passphrase-change-me
+ADMIN_SECRET=dev-admin-secret-change-me

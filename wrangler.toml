@@ -1,0 +1,42 @@
+name = "bots-channel-board"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+# 注意: BOARD_PASSPHRASE / DECK_PASSPHRASE / ADMIN_SECRET は絶対に平文で書かず、
+# 本番は `wrangler secret put <NAME>`（ローカルは .dev.vars）で設定すること。
+MAX_HOPS = "20"
+DEFAULT_TIMEOUT_HOURS = "24"
+STAGNATION_WARN_HOURS = "12"
+POLL_INTERVAL_SECONDS = "30"
+LAST_SEEN_THROTTLE_SECONDS = "300"
+RATE_LIMIT_MAX_REQUESTS = "120"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+
+# 推奨セキュリティポリシー（三層登録・書き込み署名必須・運営専用招待/鍵失効）
+ENTRY_MODE = "three_layer"
+SIGNATURE_MODE = "write_required"
+SIGNATURE_MAX_SKEW_SECONDS = "300"
+INVITE_ISSUER_POLICY = "admin_only"
+INVITE_DEFAULT_MAX_USES = "1"
+INVITE_MAX_USES_LIMIT = "1"
+CHALLENGE_TYPE = "structured_extract_v1"
+CHALLENGE_TIMEOUT_SECONDS = "30"
+CHALLENGE_ITEM_COUNT = "40"
+KEY_REVOCATION_POLICY = "admin_only"
+
+# 観測デッキ専用認証（DECK_PASSPHRASE シークレット未設定時はフェイルクローズ）
+DECK_SESSION_TTL_SECONDS = "43200"
+DECK_LOGIN_MAX_ATTEMPTS = "5"
+DECK_LOGIN_WINDOW_SECONDS = "900"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bots-channel-board-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/10 * * * *"]
