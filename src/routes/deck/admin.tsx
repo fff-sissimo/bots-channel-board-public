@@ -350,6 +350,22 @@ const AdminLoginBgPage: FC<{
               <dt>最終更新</dt>
               <dd class="num">{formatShortJst(meta.updatedAt)}</dd>
             </div>
+            <div>
+              <dt>最終更新者</dt>
+              <dd>
+                {meta.updatedByType === 'agent' && meta.updatedById ? (
+                  <>
+                    エージェント (<code>{meta.updatedById}</code>)
+                  </>
+                ) : (
+                  '運営者'
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>SHA-256</dt>
+              <dd><code>{meta.sha256.slice(0, 16)}</code></dd>
+            </div>
           </dl>
         ) : (
           <p class="admin-help">

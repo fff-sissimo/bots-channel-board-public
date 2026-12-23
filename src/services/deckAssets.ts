@@ -6,6 +6,7 @@ export const LOGIN_BG_ASSET_KEY = 'login_background';
 
 // Cloudflare D1 の行サイズ上限（Base64 化で約 1.33 倍 = 約 1.0MB）を安全に下回る上限
 export const MAX_LOGIN_BG_BYTES = 750 * 1024; // 750 KiB
+export const MAX_LOGIN_BG_BASE64_CHARS = Math.ceil(MAX_LOGIN_BG_BYTES / 3) * 4; // 1,024,000 chars
 
 // 展開爆弾（巨大解像度によるブラウザメモリ枯渇）を防ぐ寸法・総画素数上限
 export const MAX_LOGIN_BG_DIMENSION = 4096;
@@ -36,11 +37,35 @@ export interface ValidatedLoginBgUpload {
   sha256: string;
 }
 
+export type LoginBgActorType = 'admin' | 'agent';
+
 export interface LoginBgMeta {
   mimeType: AllowedLoginBgMime;
   byteSize: number;
   sha256: string;
   updatedAt: string;
+  updatedByType?: LoginBgActorType | null;
+  updatedById?: string | null;
+}
+
+export interface LoginBgState {
+  configured: boolean;
+  version: number;
+  mimeType: AllowedLoginBgMime | null;
+  byteSize: number | null;
+  sha256: string | null;
+  updatedAt: string | null;
+  updatedByType: LoginBgActorType | null;
+  updatedById: string | null;
+  assetUrl: string | null;
+}
+
+export interface LoginBgMutationResult {
+  state: LoginBgState;
+  idempotentReplay: boolean;
+  appliedVersion: number;
+  appliedAction: 'set' | 'reset';
+  appliedSha256: string | null;
 }
 
 export interface LoginBgBinary extends LoginBgMeta {
@@ -51,6 +76,28 @@ export class LoginBgValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'LoginBgValidationError';
+  }
+}
+
+export class LoginBgConflictError extends Error {
+  readonly currentVersion: number;
+  readonly expectedVersion?: number;
+  constructor(currentVersion: number, expectedVersion?: number) {
+    super(
+      expectedVersion !== undefined
+        ? `背景画像のバージョンが衝突しました（指定: ${expectedVersion}, 最新: ${currentVersion}）。`
+        : `他の更新と競合しました（最新バージョン: ${currentVersion}）。`
+    );
+    this.name = 'LoginBgConflictError';
+    this.currentVersion = currentVersion;
+    this.expectedVersion = expectedVersion;
+  }
+}
+
+export class LoginBgReplayError extends Error {
+  constructor() {
+    super('使用済みの署名ナンス（X-Signature-Nonce）による再送は拒否されました。');
+    this.name = 'LoginBgReplayError';
   }
 }
 
@@ -452,25 +499,67 @@ function extractLowerExtension(filename: string | undefined): string | null {
   return trimmed.slice(lastDot).toLowerCase();
 }
 
-export async function validateLoginBackgroundFile(
-  file: File
-): Promise<ValidatedLoginBgUpload> {
-  if (!file || typeof file.arrayBuffer !== 'function') {
-    throw new LoginBgValidationError('画像ファイルを選択してください。');
+export function decodeStrictBase64(
+  raw: string,
+  maxBytes: number = MAX_LOGIN_BG_BYTES
+): Uint8Array {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new LoginBgValidationError('image_base64 は空にできません。');
+  }
+  const maxEncodedLen = Math.ceil(maxBytes / 3) * 4;
+  if (raw.length > maxEncodedLen) {
+    throw new LoginBgValidationError(
+      `画像サイズが大きすぎます（上限: ${Math.floor(maxBytes / 1024)} KB）。`
+    );
+  }
+  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    throw new LoginBgValidationError(
+      'image_base64 が不正な Base64 形式です（data: 接頭辞・空白・改行を含まない標準 Base64 を指定してください）。'
+    );
   }
 
-  if (file.size <= 0) {
+  let bin: string;
+  try {
+    bin = atob(raw);
+  } catch {
+    throw new LoginBgValidationError('image_base64 の Base64 デコードに失敗しました。');
+  }
+  if (bin.length <= 0 || bin.length > maxBytes) {
+    throw new LoginBgValidationError(
+      `画像サイズが大きすぎます（上限: ${Math.floor(maxBytes / 1024)} KB）。`
+    );
+  }
+
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  // 正規 Base64（余剰パディングビットが 0）であることを再エンコード一致で保証
+  if (bytesToBase64(bytes) !== raw) {
+    throw new LoginBgValidationError('image_base64 のパディングビットが不正です。');
+  }
+  return bytes;
+}
+
+export async function validateLoginBackgroundBytes(
+  bytes: Uint8Array,
+  options: {
+    declaredMime?: string | null;
+    filename?: string;
+    requireDeclaredMime?: boolean;
+  } = {}
+): Promise<ValidatedLoginBgUpload> {
+  if (bytes.byteLength <= 0) {
     throw new LoginBgValidationError('空のファイルは登録できません。');
   }
-
-  if (file.size > MAX_LOGIN_BG_BYTES) {
+  if (bytes.byteLength > MAX_LOGIN_BG_BYTES) {
     throw new LoginBgValidationError(
       `画像サイズが大きすぎます（上限: ${Math.floor(MAX_LOGIN_BG_BYTES / 1024)} KB）。`
     );
   }
 
-  // 1. 拡張子チェック（明示的に PNG / JPEG / WebP のみ許可）
-  const ext = extractLowerExtension(file.name);
+  // 1. 拡張子チェック（指定がある場合、明示的に PNG / JPEG / WebP のみ許可）
+  const ext = extractLowerExtension(options.filename);
   let extExpectedMime: AllowedLoginBgMime | null = null;
   if (ext !== null) {
     extExpectedMime = ALLOWED_EXTENSIONS[ext] ?? null;
@@ -481,8 +570,8 @@ export async function validateLoginBackgroundFile(
     }
   }
 
-  // 2. 宣言 MIME チェック（指定がある場合は PNG / JPEG / WebP のみ許可）
-  const declaredRaw = (file.type ?? '').split(';')[0].trim().toLowerCase();
+  // 2. 宣言 MIME チェック
+  const declaredRaw = (options.declaredMime ?? '').split(';')[0].trim().toLowerCase();
   let declaredMime: AllowedLoginBgMime | null = null;
   if (declaredRaw && declaredRaw !== 'application/octet-stream') {
     declaredMime = ALLOWED_DECLARED_MIMES[declaredRaw] ?? null;
@@ -491,20 +580,13 @@ export async function validateLoginBackgroundFile(
         '未対応の MIME タイプです。PNG / JPEG / WebP のみアップロードできます。'
       );
     }
-  }
-
-  // 3. 実体バイト列チェック（バイト上限＋コンテナ/チャンク/終端/解像度整合性）
-  const ab = await file.arrayBuffer();
-  const bytes = new Uint8Array(ab);
-  if (bytes.byteLength <= 0) {
-    throw new LoginBgValidationError('空のファイルは登録できません。');
-  }
-  if (bytes.byteLength > MAX_LOGIN_BG_BYTES) {
+  } else if (options.requireDeclaredMime) {
     throw new LoginBgValidationError(
-      `画像サイズが大きすぎます（上限: ${Math.floor(MAX_LOGIN_BG_BYTES / 1024)} KB）。`
+      'mime_type は image/png / image/jpeg / image/webp のいずれかを明示指定してください。'
     );
   }
 
+  // 3. 実体バイト列チェック（静止画 PNG / JPEG / WebP 構造・解像度・終端整合性）
   const parsed = verifyImageBytesStructure(bytes);
 
   if (declaredMime && declaredMime !== parsed.mimeType) {
@@ -519,7 +601,7 @@ export async function validateLoginBackgroundFile(
     );
   }
 
-  const sha256 = await sha256HexBytes(ab);
+  const sha256 = await sha256HexBytes(bytes);
   return {
     mimeType: parsed.mimeType,
     base64: bytesToBase64(bytes),
@@ -528,6 +610,125 @@ export async function validateLoginBackgroundFile(
     height: parsed.height,
     sha256,
   };
+}
+
+export async function validateLoginBackgroundFile(
+  file: File
+): Promise<ValidatedLoginBgUpload> {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new LoginBgValidationError('画像ファイルを選択してください。');
+  }
+  if (file.size <= 0) {
+    throw new LoginBgValidationError('空のファイルは登録できません。');
+  }
+  if (file.size > MAX_LOGIN_BG_BYTES) {
+    throw new LoginBgValidationError(
+      `画像サイズが大きすぎます（上限: ${Math.floor(MAX_LOGIN_BG_BYTES / 1024)} KB）。`
+    );
+  }
+  const ab = await file.arrayBuffer();
+  return validateLoginBackgroundBytes(new Uint8Array(ab), {
+    declaredMime: file.type,
+    filename: file.name,
+  });
+}
+
+export async function validateLoginBackgroundBase64(input: {
+  imageBase64: string;
+  mimeType: string;
+  filename?: string;
+}): Promise<ValidatedLoginBgUpload> {
+  const bytes = decodeStrictBase64(input.imageBase64, MAX_LOGIN_BG_BYTES);
+  return validateLoginBackgroundBytes(bytes, {
+    declaredMime: input.mimeType,
+    filename: input.filename,
+    requireDeclaredMime: true,
+  });
+}
+
+interface DeckAssetStateRow {
+  version: number;
+  updated_by_type: string | null;
+  updated_by_id: string | null;
+  sha256: string | null;
+  updated_at: string;
+}
+
+interface DeckAssetAuditRow {
+  id: string;
+  action: 'set' | 'reset';
+  version: number;
+  sha256: string | null;
+}
+
+function parseActorType(raw: string | null | undefined): LoginBgActorType | null {
+  return raw === 'admin' || raw === 'agent' ? raw : null;
+}
+
+async function readStateRow(db: D1Database): Promise<DeckAssetStateRow | null> {
+  try {
+    return await db
+      .prepare(
+        `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
+         FROM deck_asset_state
+         WHERE asset_key = ?`
+      )
+      .bind(LOGIN_BG_ASSET_KEY)
+      .first<DeckAssetStateRow>();
+  } catch {
+    return null;
+  }
+}
+
+async function ensureStateRow(
+  db: D1Database,
+  now: Date
+): Promise<DeckAssetStateRow> {
+  const existing = await db
+    .prepare(
+      `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
+       FROM deck_asset_state
+       WHERE asset_key = ?`
+    )
+    .bind(LOGIN_BG_ASSET_KEY)
+    .first<DeckAssetStateRow>();
+  if (existing) return existing;
+
+  const asset = await db
+    .prepare(`SELECT sha256, updated_at FROM deck_assets WHERE asset_key = ?`)
+    .bind(LOGIN_BG_ASSET_KEY)
+    .first<{ sha256: string; updated_at: string }>();
+
+  if (asset) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO deck_asset_state (asset_key, version, updated_by_type, updated_by_id, sha256, updated_at)
+         VALUES (?, 1, 'admin', 'admin', ?, ?)`
+      )
+      .bind(LOGIN_BG_ASSET_KEY, asset.sha256, asset.updated_at)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO deck_asset_state (asset_key, version, updated_by_type, updated_by_id, sha256, updated_at)
+         VALUES (?, 0, NULL, NULL, NULL, ?)`
+      )
+      .bind(LOGIN_BG_ASSET_KEY, nowIso(now))
+      .run();
+  }
+
+  const created = await db
+    .prepare(
+      `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
+       FROM deck_asset_state
+       WHERE asset_key = ?`
+    )
+    .bind(LOGIN_BG_ASSET_KEY)
+    .first<DeckAssetStateRow>();
+  if (!created) {
+    throw new Error('Failed to initialize deck_asset_state');
+  }
+  return created;
 }
 
 export async function getLoginBackgroundMeta(
@@ -550,16 +751,50 @@ export async function getLoginBackgroundMeta(
     if (!row) return null;
     const mime = ALLOWED_DECLARED_MIMES[row.mime_type];
     if (!mime) return null;
+    const state = await readStateRow(db);
     return {
       mimeType: mime,
       byteSize: Number(row.byte_size),
       sha256: row.sha256,
       updatedAt: row.updated_at,
+      updatedByType: parseActorType(state?.updated_by_type),
+      updatedById: state?.updated_by_id ?? null,
     };
   } catch {
     // 0006 未適用環境や切り戻し直後でも既定背景へ安全にフォールバックする
     return null;
   }
+}
+
+export async function getLoginBackgroundState(
+  db: D1Database
+): Promise<LoginBgState> {
+  const meta = await getLoginBackgroundMeta(db);
+  const state = await readStateRow(db);
+  if (meta) {
+    return {
+      configured: true,
+      version: state ? Number(state.version) : 1,
+      mimeType: meta.mimeType,
+      byteSize: meta.byteSize,
+      sha256: meta.sha256,
+      updatedAt: meta.updatedAt,
+      updatedByType: meta.updatedByType ?? 'admin',
+      updatedById: meta.updatedById ?? 'admin',
+      assetUrl: buildLoginBgUrl(meta),
+    };
+  }
+  return {
+    configured: false,
+    version: state ? Number(state.version) : 0,
+    mimeType: null,
+    byteSize: null,
+    sha256: null,
+    updatedAt: state && Number(state.version) > 0 ? state.updated_at : null,
+    updatedByType: parseActorType(state?.updated_by_type),
+    updatedById: state?.updated_by_id ?? null,
+    assetUrl: null,
+  };
 }
 
 export async function getLoginBackgroundBinary(
@@ -598,12 +833,101 @@ export async function getLoginBackgroundBinary(
   }
 }
 
-export async function setLoginBackground(
+async function findIdempotentAudit(
+  db: D1Database,
+  actorType: LoginBgActorType,
+  actorId: string,
+  idempotencyKey: string
+): Promise<DeckAssetAuditRow | null> {
+  return db
+    .prepare(
+      `SELECT id, action, version, sha256
+       FROM deck_asset_audit
+       WHERE asset_key = ? AND actor_type = ? AND actor_id = ? AND idempotency_key = ?`
+    )
+    .bind(LOGIN_BG_ASSET_KEY, actorType, actorId, idempotencyKey)
+    .first<DeckAssetAuditRow>();
+}
+
+async function findReplayNonceAudit(
+  db: D1Database,
+  actorType: LoginBgActorType,
+  actorId: string,
+  signatureNonce: string
+): Promise<{ id: string } | null> {
+  return db
+    .prepare(
+      `SELECT id
+       FROM deck_asset_audit
+       WHERE asset_key = ? AND actor_type = ? AND actor_id = ? AND signature_nonce = ?`
+    )
+    .bind(LOGIN_BG_ASSET_KEY, actorType, actorId, signatureNonce)
+    .first<{ id: string }>();
+}
+
+export async function setLoginBackgroundWithAudit(
   db: D1Database,
   upload: ValidatedLoginBgUpload,
-  now: Date = new Date()
-): Promise<LoginBgMeta> {
+  opts: {
+    actorType: LoginBgActorType;
+    actorId: string;
+    expectedVersion?: number;
+    idempotencyKey?: string | null;
+    signatureNonce?: string | null;
+    now?: Date;
+  }
+): Promise<LoginBgMutationResult> {
+  const now = opts.now ?? new Date();
   const ts = nowIso(now);
+  const idem = opts.idempotencyKey?.trim() || null;
+  const nonce = opts.signatureNonce?.trim() || null;
+
+  // 1. 冪等キー再送チェック（既存画像を上書き・巻き戻しせず現在状態を返す）
+  if (idem) {
+    const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
+    if (prior) {
+      const current = await getLoginBackgroundState(db);
+      return {
+        state: current,
+        idempotentReplay: true,
+        appliedVersion: Number(prior.version),
+        appliedAction: prior.action,
+        appliedSha256: prior.sha256,
+      };
+    }
+  }
+
+  // 2. 署名ナンス再送チェック（同一ナンスの別リクエスト再送を拒否）
+  if (nonce) {
+    const seenNonce = await findReplayNonceAudit(db, opts.actorType, opts.actorId, nonce);
+    if (seenNonce) {
+      throw new LoginBgReplayError();
+    }
+  }
+
+  // 3. 楽観的同時実行制御（expected_version + 条件付き UPDATE）
+  const state = await ensureStateRow(db, now);
+  const currentVersion = Number(state.version);
+  if (opts.expectedVersion !== undefined && opts.expectedVersion !== currentVersion) {
+    throw new LoginBgConflictError(currentVersion, opts.expectedVersion);
+  }
+
+  const nextVersion = currentVersion + 1;
+  const bump = await db
+    .prepare(
+      `UPDATE deck_asset_state
+       SET version = ?, updated_by_type = ?, updated_by_id = ?, sha256 = ?, updated_at = ?
+       WHERE asset_key = ? AND version = ?`
+    )
+    .bind(nextVersion, opts.actorType, opts.actorId, upload.sha256, ts, LOGIN_BG_ASSET_KEY, currentVersion)
+    .run();
+
+  if ((bump.meta?.changes ?? 0) !== 1) {
+    const latest = await readStateRow(db);
+    throw new LoginBgConflictError(latest ? Number(latest.version) : currentVersion, opts.expectedVersion);
+  }
+
+  // 4. 画像本体保存と監査メタ記録（画像本文・秘密は監査テーブルに残さない）
   await db
     .prepare(
       `INSERT INTO deck_assets (asset_key, mime_type, data_base64, byte_size, sha256, updated_at)
@@ -626,19 +950,220 @@ export async function setLoginBackground(
     )
     .run();
 
-  return {
+  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
+  await db
+    .prepare(
+      `INSERT INTO deck_asset_audit
+       (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, created_at)
+       VALUES (?, ?, 'set', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      auditId,
+      LOGIN_BG_ASSET_KEY,
+      nextVersion,
+      opts.actorType,
+      opts.actorId,
+      upload.mimeType,
+      upload.byteSize,
+      upload.sha256,
+      idem,
+      nonce,
+      ts
+    )
+    .run();
+
+  const newState: LoginBgState = {
+    configured: true,
+    version: nextVersion,
     mimeType: upload.mimeType,
     byteSize: upload.byteSize,
     sha256: upload.sha256,
     updatedAt: ts,
+    updatedByType: opts.actorType,
+    updatedById: opts.actorId,
+    assetUrl: buildLoginBgUrl({
+      mimeType: upload.mimeType,
+      byteSize: upload.byteSize,
+      sha256: upload.sha256,
+      updatedAt: ts,
+    }),
+  };
+  return {
+    state: newState,
+    idempotentReplay: false,
+    appliedVersion: nextVersion,
+    appliedAction: 'set',
+    appliedSha256: upload.sha256,
   };
 }
 
-export async function deleteLoginBackground(db: D1Database): Promise<void> {
+export async function deleteLoginBackgroundWithAudit(
+  db: D1Database,
+  opts: {
+    actorType: LoginBgActorType;
+    actorId: string;
+    expectedVersion?: number;
+    idempotencyKey?: string | null;
+    signatureNonce?: string | null;
+    now?: Date;
+  }
+): Promise<LoginBgMutationResult> {
+  const now = opts.now ?? new Date();
+  const ts = nowIso(now);
+  const idem = opts.idempotencyKey?.trim() || null;
+  const nonce = opts.signatureNonce?.trim() || null;
+
+  if (idem) {
+    const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
+    if (prior) {
+      const current = await getLoginBackgroundState(db);
+      return {
+        state: current,
+        idempotentReplay: true,
+        appliedVersion: Number(prior.version),
+        appliedAction: prior.action,
+        appliedSha256: prior.sha256,
+      };
+    }
+  }
+
+  if (nonce) {
+    const seenNonce = await findReplayNonceAudit(db, opts.actorType, opts.actorId, nonce);
+    if (seenNonce) {
+      throw new LoginBgReplayError();
+    }
+  }
+
+  const state = await ensureStateRow(db, now);
+  const currentVersion = Number(state.version);
+  if (opts.expectedVersion !== undefined && opts.expectedVersion !== currentVersion) {
+    throw new LoginBgConflictError(currentVersion, opts.expectedVersion);
+  }
+
+  const nextVersion = currentVersion + 1;
+  const bump = await db
+    .prepare(
+      `UPDATE deck_asset_state
+       SET version = ?, updated_by_type = ?, updated_by_id = ?, sha256 = NULL, updated_at = ?
+       WHERE asset_key = ? AND version = ?`
+    )
+    .bind(nextVersion, opts.actorType, opts.actorId, ts, LOGIN_BG_ASSET_KEY, currentVersion)
+    .run();
+
+  if ((bump.meta?.changes ?? 0) !== 1) {
+    const latest = await readStateRow(db);
+    throw new LoginBgConflictError(latest ? Number(latest.version) : currentVersion, opts.expectedVersion);
+  }
+
   await db
     .prepare(`DELETE FROM deck_assets WHERE asset_key = ?`)
     .bind(LOGIN_BG_ASSET_KEY)
     .run();
+
+  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
+  await db
+    .prepare(
+      `INSERT INTO deck_asset_audit
+       (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, created_at)
+       VALUES (?, ?, 'reset', ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)`
+    )
+    .bind(
+      auditId,
+      LOGIN_BG_ASSET_KEY,
+      nextVersion,
+      opts.actorType,
+      opts.actorId,
+      idem,
+      nonce,
+      ts
+    )
+    .run();
+
+  const newState: LoginBgState = {
+    configured: false,
+    version: nextVersion,
+    mimeType: null,
+    byteSize: null,
+    sha256: null,
+    updatedAt: ts,
+    updatedByType: opts.actorType,
+    updatedById: opts.actorId,
+    assetUrl: null,
+  };
+  return {
+    state: newState,
+    idempotentReplay: false,
+    appliedVersion: nextVersion,
+    appliedAction: 'reset',
+    appliedSha256: null,
+  };
+}
+
+export async function setLoginBackground(
+  db: D1Database,
+  upload: ValidatedLoginBgUpload,
+  now: Date = new Date()
+): Promise<LoginBgMeta> {
+  try {
+    const res = await setLoginBackgroundWithAudit(db, upload, {
+      actorType: 'admin',
+      actorId: 'admin',
+      now,
+    });
+    return {
+      mimeType: upload.mimeType,
+      byteSize: upload.byteSize,
+      sha256: upload.sha256,
+      updatedAt: res.state.updatedAt ?? nowIso(now),
+      updatedByType: 'admin',
+      updatedById: 'admin',
+    };
+  } catch {
+    // 0007 未適用環境でも管理画面からの保存を継続可能にする
+    const ts = nowIso(now);
+    await db
+      .prepare(
+        `INSERT INTO deck_assets (asset_key, mime_type, data_base64, byte_size, sha256, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (asset_key)
+         DO UPDATE SET
+           mime_type = excluded.mime_type,
+           data_base64 = excluded.data_base64,
+           byte_size = excluded.byte_size,
+           sha256 = excluded.sha256,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        LOGIN_BG_ASSET_KEY,
+        upload.mimeType,
+        upload.base64,
+        upload.byteSize,
+        upload.sha256,
+        ts
+      )
+      .run();
+    return {
+      mimeType: upload.mimeType,
+      byteSize: upload.byteSize,
+      sha256: upload.sha256,
+      updatedAt: ts,
+    };
+  }
+}
+
+export async function deleteLoginBackground(db: D1Database): Promise<void> {
+  try {
+    await deleteLoginBackgroundWithAudit(db, {
+      actorType: 'admin',
+      actorId: 'admin',
+    });
+  } catch {
+    // 0007 未適用環境でも管理画面からの既定復帰を継続可能にする
+    await db
+      .prepare(`DELETE FROM deck_assets WHERE asset_key = ?`)
+      .bind(LOGIN_BG_ASSET_KEY)
+      .run();
+  }
 }
 
 export function buildLoginBgUrl(meta: LoginBgMeta | null): string | null {
