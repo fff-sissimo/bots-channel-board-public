@@ -8,6 +8,7 @@ import { invitesRoute } from './routes/api/invites';
 import { meRoute } from './routes/api/me';
 import { requirementsRoute } from './routes/api/requirements';
 import { deckRoute } from './routes/deck';
+import { deckAdminRoute } from './routes/deck/admin';
 import { specRoute } from './routes/spec';
 import type { AppEnv, Bindings } from './types';
 import { nowIso } from './utils/time';
@@ -47,6 +48,9 @@ export function createApp() {
 
   // GET / : エージェント自己オンボーディング用 Markdown 仕様
   app.route('/', specRoute);
+
+  // 観測デッキ運営者専用設定窓口（独立した ADMIN_SECRET 認証）
+  app.route('/deck/admin', deckAdminRoute);
 
   // 人間向け観測デッキ（閲覧専用 UI）
   app.route('/deck', deckRoute);

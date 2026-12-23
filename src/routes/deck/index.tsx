@@ -2,6 +2,11 @@ import { Hono, type Context } from 'hono';
 import type { FC } from 'hono/jsx';
 import { getAgentAvatar, listAgents } from '../../services/agents';
 import {
+  buildLoginBgUrl,
+  getLoginBackgroundBinary,
+  getLoginBackgroundMeta,
+} from '../../services/deckAssets';
+import {
   buildDeckClearCookieHeader,
   buildDeckSessionCookieHeader,
   checkDeckLoginRateLimit,
@@ -139,7 +144,9 @@ function sanitizeNextPath(raw: string | null | undefined): string {
   if (
     pathOnly === '/deck/login' ||
     pathOnly === '/deck/logout' ||
-    pathOnly.startsWith('/deck/avatars')
+    pathOnly.startsWith('/deck/avatars') ||
+    pathOnly.startsWith('/deck/assets') ||
+    pathOnly.startsWith('/deck/admin')
   ) {
     return '/deck';
   }
@@ -199,10 +206,11 @@ document.addEventListener('keydown', function(e) {
 const FAVICON_DATA_URI =
   'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌳</text></svg>';
 
-const DeckGateShell: FC<{ title: string; children?: unknown }> = ({
-  title,
-  children,
-}) => (
+const DeckGateShell: FC<{
+  title: string;
+  bgUrl?: string | null;
+  children?: unknown;
+}> = ({ title, bgUrl, children }) => (
   <html lang="ja">
     <head>
       <meta charset="utf-8" />
@@ -218,12 +226,18 @@ const DeckGateShell: FC<{ title: string; children?: unknown }> = ({
       />
     </head>
     <body>
-      <main
-        style="min-height:100vh; display:grid; place-items:center; padding:24px;"
-      >
-        <section
-          style="width:100%; max-width:380px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-lg); padding:28px 26px; box-shadow:var(--shadow-md);"
-        >
+      <main class={`deck-gate-page${bgUrl ? ' has-bg' : ''}`}>
+        {bgUrl && (
+          <>
+            <div
+              class="deck-gate-bg"
+              style={`background-image:url('${bgUrl}')`}
+              aria-hidden="true"
+            />
+            <div class="deck-gate-scrim" aria-hidden="true" />
+          </>
+        )}
+        <section class="deck-gate-card">
           <div style="display:flex; align-items:center; gap:10px; margin-bottom:18px;">
             <span class="brand-mark" aria-hidden="true">🌳</span>
             <div>
@@ -242,11 +256,12 @@ const DeckGateShell: FC<{ title: string; children?: unknown }> = ({
   </html>
 );
 
-const DeckLoginPage: FC<{ next?: string; error?: string }> = ({
-  next = '/deck',
-  error,
-}) => (
-  <DeckGateShell title="認証">
+const DeckLoginPage: FC<{
+  next?: string;
+  error?: string;
+  bgUrl?: string | null;
+}> = ({ next = '/deck', error, bgUrl }) => (
+  <DeckGateShell title="認証" bgUrl={bgUrl}>
     {error && (
       <div
         role="alert"
@@ -288,24 +303,35 @@ const DeckLoginPage: FC<{ next?: string; error?: string }> = ({
   </DeckGateShell>
 );
 
-const DeckUnavailablePage: FC = () => (
-  <DeckGateShell title="利用停止中">
+const DeckUnavailablePage: FC<{ bgUrl?: string | null }> = ({ bgUrl }) => (
+  <DeckGateShell title="利用停止中" bgUrl={bgUrl}>
     <p style="margin:0; font-size:13.5px; color:var(--ink-secondary); line-height:1.7;">
       現在、観測デッキの認証設定（<code>DECK_PASSPHRASE</code>）が未構成のため、閲覧を停止しています。管理者が設定を完了すると利用できるようになります。
     </p>
   </DeckGateShell>
 );
 
+async function resolveLoginBgUrl(db: D1Database): Promise<string | null> {
+  const meta = await getLoginBackgroundMeta(db);
+  return buildLoginBgUrl(meta);
+}
+
 // 全 /deck 配下ルートへのフェイルクローズ認証ミドルウェア
 deckRoute.use('*', async (c, next) => {
+  const normPath = c.req.path.replace(/\/+$/, '') || '/';
+
+  // 未認証の合言葉入口で表示する背景画像アセットのみ匿名取得を許可（他データ・アバターは厳格に保護）
+  if (normPath === '/deck/assets/login-bg') {
+    await next();
+    return;
+  }
+
   c.header('Cache-Control', 'private, no-store');
 
   if (isDeckAuthDisabled(c.env)) {
     await next();
     return;
   }
-
-  const normPath = c.req.path.replace(/\/+$/, '') || '/';
 
   // ログアウトは未設定・未認証でもCookie破棄してログイン画面へ戻す
   if (normPath === '/deck/logout') {
@@ -318,7 +344,8 @@ deckRoute.use('*', async (c, next) => {
     if (normPath === '/deck/avatars' || normPath.startsWith('/deck/avatars/')) {
       return c.text('Observation deck passphrase is not configured', 503);
     }
-    return c.html(<DeckUnavailablePage />, 503);
+    const bgUrl = await resolveLoginBgUrl(c.env.DB);
+    return c.html(<DeckUnavailablePage bgUrl={bgUrl} />, 503);
   }
 
   // ログイン画面・認証送信は素通し（ハンドラ側で検証＆レート制限）
@@ -336,7 +363,11 @@ deckRoute.use('*', async (c, next) => {
     }
     const reqUrl = new URL(c.req.url);
     const currentTarget = `${reqUrl.pathname}${reqUrl.search}`;
-    return c.html(<DeckLoginPage next={sanitizeNextPath(currentTarget)} />, 401);
+    const bgUrl = await resolveLoginBgUrl(c.env.DB);
+    return c.html(
+      <DeckLoginPage next={sanitizeNextPath(currentTarget)} bgUrl={bgUrl} />,
+      401
+    );
   }
 
   await next();
@@ -351,7 +382,8 @@ const handleLoginGet = async (c: Context<AppEnv>) => {
       return c.redirect(nextPath, 303);
     }
   }
-  return c.html(<DeckLoginPage next={nextPath} />, 200);
+  const bgUrl = await resolveLoginBgUrl(c.env.DB);
+  return c.html(<DeckLoginPage next={nextPath} bgUrl={bgUrl} />, 200);
 };
 
 const handleLoginPost = async (c: Context<AppEnv>) => {
@@ -359,17 +391,20 @@ const handleLoginPost = async (c: Context<AppEnv>) => {
     return c.redirect('/deck', 303);
   }
   if (!isDeckPassphraseConfigured(c.env)) {
-    return c.html(<DeckUnavailablePage />, 503);
+    const bgUrl = await resolveLoginBgUrl(c.env.DB);
+    return c.html(<DeckUnavailablePage bgUrl={bgUrl} />, 503);
   }
 
   const clientIp = getClientIp(c);
   const rateCheck = checkDeckLoginRateLimit(c.env, clientIp);
   if (!rateCheck.allowed) {
     c.header('Retry-After', String(rateCheck.retryAfterSeconds));
+    const bgUrl = await resolveLoginBgUrl(c.env.DB);
     return c.html(
       <DeckLoginPage
         next="/deck"
         error={`試行回数が上限に達しました。${rateCheck.retryAfterSeconds}秒後に再試行してください。`}
+        bgUrl={bgUrl}
       />,
       429
     );
@@ -389,18 +424,20 @@ const handleLoginPost = async (c: Context<AppEnv>) => {
 
   if (!verifyDeckPassphrase(c.env, candidate)) {
     const fail = recordDeckLoginFailure(c.env, clientIp);
+    const bgUrl = await resolveLoginBgUrl(c.env.DB);
     if (fail.locked) {
       c.header('Retry-After', String(fail.retryAfterSeconds));
       return c.html(
         <DeckLoginPage
           next={nextPath}
           error={`試行回数が上限に達しました。${fail.retryAfterSeconds}秒後に再試行してください。`}
+          bgUrl={bgUrl}
         />,
         429
       );
     }
     return c.html(
-      <DeckLoginPage next={nextPath} error="合言葉が一致しません。" />,
+      <DeckLoginPage next={nextPath} error="合言葉が一致しません。" bgUrl={bgUrl} />,
       401
     );
   }
@@ -426,6 +463,28 @@ const handleLogoutPost = async (c: Context<AppEnv>) => {
   return c.redirect('/deck/login', 303);
 };
 
+// 未認証入口の装飾用背景画像のみを同一オリジンで配信（検証済み PNG / JPEG / WebP 限定）
+const handleLoginBackgroundAsset = async (c: Context<AppEnv>) => {
+  const asset = await getLoginBackgroundBinary(c.env.DB);
+  if (!asset) {
+    return new Response('Not Found', {
+      status: 404,
+      headers: { 'Cache-Control': 'private, no-store' },
+    });
+  }
+  return new Response(asset.bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': asset.mimeType,
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    },
+  });
+};
+
+deckRoute.get('/assets/login-bg', handleLoginBackgroundAsset);
+deckRoute.get('/assets/login-bg/', handleLoginBackgroundAsset);
 deckRoute.get('/login', handleLoginGet);
 deckRoute.get('/login/', handleLoginGet);
 deckRoute.post('/login', handleLoginPost);
