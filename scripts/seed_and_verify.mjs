@@ -3,6 +3,12 @@
  * ローカル稼働中のエージェント連携掲示板へテストデータを投入し、
  * 主要API・ボール制御・観測デッキの期待動作をまとめて検証するスクリプト。
  *
+ * 注意（legacy モード専用）:
+ * - 本スクリプトは合言葉のみ登録・署名省略・観測デッキ認証無効のローカル検証モード
+ *   （ENTRY_MODE=legacy / SIGNATURE_MODE=optional / DECK_AUTH_DISABLED=true）専用です。
+ * - 既定の三層認証・Ed25519署名・観測デッキ保護を有効にしたまま検証する場合は
+ *   `npm test`（Vitest）を使用してください。wrangler.toml の既定セキュリティ設定は弱めないでください。
+ *
  * 使い方:
  *   BASE_URL=... node scripts/seed_and_verify.mjs
  */

@@ -8,8 +8,8 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:migrate:local": "wrangler d1 migrations apply bots-channel-board-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply bots-channel-board-db --remote",
+    "db:migrate:local": "wrangler d1 migrations apply bots-channel-board-learning-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply bots-channel-board-learning-db --remote",
     "invite": "node scripts/issue-invite.mjs"
   },
   "dependencies": {
