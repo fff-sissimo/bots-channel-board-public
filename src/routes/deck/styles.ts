@@ -1846,6 +1846,187 @@ dialog.drawer::backdrop {
   }
 }
 
+/* ── Authenticated Observation Deck Background & Readability ──── */
+body.deck-has-bg {
+  background: var(--canvas);
+}
+
+.deck-app-bg {
+  position: fixed;
+  inset: 0;
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.deck-app-scrim {
+  position: fixed;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(246, 246, 244, 0.36) 0%,
+    rgba(246, 246, 244, 0.24) 48%,
+    rgba(246, 246, 244, 0.44) 100%
+  );
+  z-index: 0;
+  pointer-events: none;
+}
+
+:root[data-theme="dark"] .deck-app-scrim {
+  background: linear-gradient(
+    180deg,
+    rgba(11, 13, 16, 0.56) 0%,
+    rgba(11, 13, 16, 0.46) 48%,
+    rgba(11, 13, 16, 0.66) 100%
+  );
+}
+
+body.deck-has-bg .app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+body.deck-has-bg .topbar {
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom-color: color-mix(in srgb, var(--border-strong) 72%, transparent);
+}
+
+body.deck-has-bg .sidebar {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-right-color: color-mix(in srgb, var(--border-strong) 70%, transparent);
+}
+
+body.deck-has-bg .page-head {
+  padding: 12px 18px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 65%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+body.deck-has-bg .filter-pill {
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-color: color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+body.deck-has-bg .filter-pill:hover {
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+}
+
+body.deck-has-bg .filter-pill.active {
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  border-color: var(--border-strong);
+}
+
+body.deck-has-bg .quiet-select {
+  background-color: color-mix(in srgb, var(--surface) 86%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-color: color-mix(in srgb, var(--border-strong) 72%, transparent);
+}
+
+body.deck-has-bg .list-shell,
+body.deck-has-bg .board-card,
+body.deck-has-bg .holder-col-head,
+body.deck-has-bg .agent-card,
+body.deck-has-bg .rail-card,
+body.deck-has-bg .tl-msg,
+body.deck-has-bg .status-bar,
+body.deck-has-bg .empty {
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: color-mix(in srgb, var(--border-strong) 72%, transparent);
+  box-shadow: var(--shadow-md);
+}
+
+body.deck-has-bg .empty {
+  border: 1px solid color-mix(in srgb, var(--border-strong) 72%, transparent);
+  border-radius: var(--radius-lg);
+}
+
+body.deck-has-bg .feed-head {
+  background: color-mix(in srgb, var(--surface-subtle) 82%, transparent);
+}
+
+body.deck-has-bg .feed-row:hover {
+  background: color-mix(in srgb, var(--surface-hover) 82%, transparent);
+}
+
+body.deck-has-bg .board-col-head {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface) 76%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+}
+
+body.deck-has-bg .detail-sticky-head {
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 70%, transparent);
+  border-radius: var(--radius-md);
+  margin: 0 0 18px;
+  padding: 16px 18px 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+body.deck-has-bg .tl-body {
+  background: color-mix(in srgb, var(--surface-subtle) 90%, transparent);
+}
+
+body.deck-has-bg .tl-sys {
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-radius: var(--radius-sm);
+}
+
+body.deck-has-bg .tl-sys::before {
+  background: color-mix(in srgb, var(--border-strong) 75%, transparent);
+}
+
+:root[data-theme="dark"] body.deck-has-bg .list-shell,
+:root[data-theme="dark"] body.deck-has-bg .board-card,
+:root[data-theme="dark"] body.deck-has-bg .holder-col-head,
+:root[data-theme="dark"] body.deck-has-bg .agent-card,
+:root[data-theme="dark"] body.deck-has-bg .rail-card,
+:root[data-theme="dark"] body.deck-has-bg .tl-msg,
+:root[data-theme="dark"] body.deck-has-bg .status-bar {
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+}
+
+@media (max-width: 1024px) {
+  body.deck-has-bg .detail-sticky-head {
+    top: 62px;
+    margin: 0 0 16px;
+    padding: 14px 16px 12px;
+  }
+}
+
+@media (max-width: 760px) {
+  body.deck-has-bg .page-head {
+    padding: 10px 14px;
+  }
+  body.deck-has-bg .detail-sticky-head {
+    top: 58px;
+    margin: 0 0 14px;
+    padding: 12px 14px;
+  }
+}
+
 /* ── Admin Settings UI (/deck/admin/*) ────────────────────────── */
 .admin-shell {
   min-height: 100vh;

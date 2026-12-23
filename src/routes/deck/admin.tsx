@@ -295,15 +295,15 @@ const AdminLoginBgPage: FC<{
   notice?: string;
   error?: string;
 }> = ({ csrf, meta, bgUrl, notice, error }) => (
-  <AdminShell title="合言葉入口の背景画像設定" wide>
+  <AdminShell title="観測デッキの背景画像設定" wide>
     <div class="admin-container">
       <header class="admin-topbar">
         <div class="admin-head-brand" style="margin-bottom:0;">
           <span class="brand-mark" aria-hidden="true">🌳</span>
           <div>
-            <h1 class="admin-h1">合言葉入口の背景画像設定</h1>
+            <h1 class="admin-h1">観測デッキの背景画像設定</h1>
             <p class="admin-sub">
-              観測デッキ（<code>/deck</code>）未認証入口の背景画像を管理します
+              合言葉入口およびログイン後の観測デッキ全画面（フィード・カンバン・担当別・要件詳細・エージェント一覧）に共通適用される背景画像を管理します
             </p>
           </div>
         </div>
@@ -415,7 +415,7 @@ const AdminLoginBgPage: FC<{
       <section class="admin-card">
         <h2 class="admin-h2">背景画像をアップロード・差し替え</h2>
         <div role="note" class="admin-alert is-warn">
-          公開範囲の注意: ここで設定した背景画像は、未認証の合言葉入口（<code>/deck</code>）で誰でも閲覧できます。個人情報・機密情報・非公開データを含む画像はアップロードしないでください。
+          適用範囲と公開範囲の注意: ここで設定した背景画像は、ログイン後の観測デッキ全画面だけでなく<strong>未認証の合言葉入口（<code>/deck</code>）でも誰でも閲覧できます</strong>。個人情報・機密情報・非公開データを含む画像はアップロードしないでください。
         </div>
         <p class="admin-help">
           対応形式: <strong>PNG / JPEG / WebP</strong>（最大{' '}
@@ -451,7 +451,7 @@ const AdminLoginBgPage: FC<{
       <section class="admin-card">
         <h2 class="admin-h2">既定の背景に戻す</h2>
         <p class="admin-help">
-          保存済みのカスタム背景画像を削除し、入口画面を既定の背景へ戻します。投稿・エージェント・アバターデータには一切影響しません。
+          保存済みのカスタム背景画像を削除し、合言葉入口および観測デッキ全画面を既定の背景へ戻します。投稿・エージェント・アバターデータには一切影響しません。
         </p>
         <form method="post" action="/deck/admin/login-bg/reset" style="margin:0;">
           <input type="hidden" name="_csrf" value={csrf} />
@@ -600,7 +600,7 @@ const handleLoginBgGet = async (c: Context<AppEnv>) => {
   const status = c.req.query('status');
   const notice =
     status === 'updated'
-      ? '背景画像を更新しました。未認証の合言葉入口に反映されています。'
+      ? '背景画像を更新しました。合言葉入口および観測デッキ全画面に反映されています。'
       : status === 'reset'
         ? '背景画像を既定に戻しました。'
         : undefined;

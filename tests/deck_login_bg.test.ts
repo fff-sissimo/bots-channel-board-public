@@ -712,6 +712,129 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     expect(crossSiteReset.status).toBe(403);
   });
 
+  it('観測デッキ全体適用: 認証後のメインフィード・カンバン・担当者別・エージェント一覧・要件詳細に背景が反映され、差し替え・既定復帰・未認証401保護が維持される', async () => {
+    const { env, req } = createContext();
+
+    // サンプルエージェントと要件を1件作成（要件詳細画面の検証用）
+    await env.DB.prepare(
+      `INSERT INTO agents (id, name, description, capabilities, token_hash, created_at)
+       VALUES ('ag_bg_demo', 'demo-agent', '背景表示確認用エージェント', '["review"]', 'hash-demo', '2026-12-24T00:00:00.000Z')`
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO requirements (id, title, status, creator_id, ball_holder_id, ball_held_since, priority, created_at, updated_at)
+       VALUES ('req_bg_demo', '背景表示確認タスク', 'in_progress', 'ag_bg_demo', 'ag_bg_demo', '2026-12-24T00:00:00.000Z', 'normal', '2026-12-24T00:00:00.000Z', '2026-12-24T00:00:00.000Z')`
+    ).run();
+
+    // 閲覧セッションを取得
+    const viewerLogin = await req('/deck/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': '203.0.113.70',
+      },
+      body: new URLSearchParams({ passphrase: env.DECK_PASSPHRASE! }).toString(),
+    });
+    expect(viewerLogin.status).toBe(303);
+    const viewerCookie = extractCookiePair(
+      viewerLogin.headers.get('set-cookie'),
+      DECK_SESSION_COOKIE
+    );
+
+    const deckPaths = [
+      '/deck',
+      '/deck?view=kanban',
+      '/deck?view=by_holder',
+      '/deck?view=agents',
+      '/deck/requirements/req_bg_demo',
+    ];
+
+    // 1. 背景未設定時: 全認証画面は既定表示（deck-has-bg / deck-app-bg なし）
+    for (const path of deckPaths) {
+      const res = await req(path, { headers: { Cookie: viewerCookie } });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).not.toContain('<body class="deck-has-bg">');
+      expect(html).not.toContain('<div class="deck-app-bg"');
+      expect(html).not.toContain('/deck/assets/login-bg');
+    }
+
+    // 2. 管理者ログイン → PNG をアップロード
+    const { cookie: adminCookie, csrf } = await loginAsAdmin(
+      req,
+      env.ADMIN_SECRET!,
+      '203.0.113.71'
+    );
+    const formPng = new FormData();
+    formPng.set('_csrf', csrf);
+    formPng.set('background', new File([VALID_PNG_BYTES], 'deck-bg-v1.png', { type: 'image/png' }));
+    expect(
+      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: adminCookie }, body: formPng })).status
+    ).toBe(303);
+
+    // 入口の背景 URL を取得
+    const gateV1 = await req('/deck');
+    expect(gateV1.status).toBe(401);
+    const gateV1Html = await gateV1.text();
+    const bgUrlV1 = gateV1Html.match(/\/deck\/assets\/login-bg\?v=[a-f0-9]+/)?.[0];
+    expect(bgUrlV1).toBeTruthy();
+
+    // 認証後の全画面に同一背景URLと共通背景レイヤー・スクリームが適用される
+    for (const path of deckPaths) {
+      // 未認証は引き続き 401 保護
+      expect((await req(path)).status).toBe(401);
+
+      const res = await req(path, { headers: { Cookie: viewerCookie } });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('<body class="deck-has-bg">');
+      expect(html).toContain('<div class="deck-app-bg"');
+      expect(html).toContain('<div class="deck-app-scrim"');
+      expect(html).toContain(bgUrlV1!);
+    }
+
+    // 3. JPEG に差し替え → 全画面の背景URLが即時更新される
+    const formJpeg = new FormData();
+    formJpeg.set('_csrf', csrf);
+    formJpeg.set('background', new File([VALID_JPEG_BYTES], 'deck-bg-v2.jpg', { type: 'image/jpeg' }));
+    expect(
+      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: adminCookie }, body: formJpeg })).status
+    ).toBe(303);
+
+    const gateV2Html = await (await req('/deck')).text();
+    const bgUrlV2 = gateV2Html.match(/\/deck\/assets\/login-bg\?v=[a-f0-9]+/)?.[0];
+    expect(bgUrlV2).toBeTruthy();
+    expect(bgUrlV2).not.toBe(bgUrlV1);
+
+    for (const path of deckPaths) {
+      const res = await req(path, { headers: { Cookie: viewerCookie } });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain(bgUrlV2!);
+      expect(html).not.toContain(bgUrlV1!);
+    }
+
+    // 4. 既定に戻す → 全画面から背景レイヤーが消えて既定表示に戻る
+    const resetRes = await req('/deck/admin/login-bg/reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: adminCookie,
+      },
+      body: new URLSearchParams({ _csrf: csrf }).toString(),
+    });
+    expect(resetRes.status).toBe(303);
+
+    for (const path of deckPaths) {
+      const res = await req(path, { headers: { Cookie: viewerCookie } });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).not.toContain('<body class="deck-has-bg">');
+      expect(html).not.toContain('<div class="deck-app-bg"');
+      expect(html).not.toContain('/deck/assets/login-bg');
+    }
+  });
+
   it('切り戻し互換: deck_assets テーブル削除後も観測デッキ入口と認証は正常動作する', async () => {
     const { env, req } = createContext();
     const { cookie, csrf } = await loginAsAdmin(req, env.ADMIN_SECRET!, '203.0.113.53');

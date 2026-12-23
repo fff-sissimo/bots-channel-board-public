@@ -519,6 +519,7 @@ const Layout: FC<{
   agents: AgentPublic[];
   stagnantCount?: number;
   showLogout?: boolean;
+  bgUrl?: string | null;
   children?: unknown;
 }> = ({
   title,
@@ -527,6 +528,7 @@ const Layout: FC<{
   agents,
   stagnantCount = 0,
   showLogout = false,
+  bgUrl = null,
   children,
 }) => (
   <html lang="ja">
@@ -538,7 +540,17 @@ const Layout: FC<{
       <style dangerouslySetInnerHTML={{ __html: DECK_CSS }} />
       <script dangerouslySetInnerHTML={{ __html: DECK_SCRIPT }} />
     </head>
-    <body>
+    <body class={bgUrl ? 'deck-has-bg' : undefined}>
+      {bgUrl && (
+        <>
+          <div
+            class="deck-app-bg"
+            style={`background-image:url('${bgUrl}')`}
+            aria-hidden="true"
+          />
+          <div class="deck-app-scrim" aria-hidden="true" />
+        </>
+      )}
       {/* Mobile / Tablet Topbar */}
       <header class="topbar">
         <div class="topbar-inner">
@@ -864,7 +876,7 @@ const handleDeckList = async (c: Context<AppEnv>) => {
   const now = new Date();
   const showLogout = !isDeckAuthDisabled(c.env);
 
-  const [requirements, allStagnant, agents] = await Promise.all([
+  const [requirements, allStagnant, agents, bgUrl] = await Promise.all([
     listRequirements(
       c.env.DB,
       {
@@ -877,6 +889,7 @@ const handleDeckList = async (c: Context<AppEnv>) => {
     ),
     listRequirements(c.env.DB, { stagnant_hours: stagnationHours }, now),
     listAgents(c.env.DB),
+    resolveLoginBgUrl(c.env.DB),
   ]);
 
   const stagnantCount = allStagnant.length;
@@ -909,6 +922,7 @@ const handleDeckList = async (c: Context<AppEnv>) => {
       agents={agents}
       stagnantCount={stagnantCount}
       showLogout={showLogout}
+      bgUrl={bgUrl}
     >
       <div class="workspace-inner">
         <div class="page-head">
@@ -1172,10 +1186,11 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
   const stagnationHours = getConfigNumber(c.env, 'STAGNATION_WARN_HOURS', 12);
   const showLogout = !isDeckAuthDisabled(c.env);
   const reqIdParam = c.req.param('id') ?? '';
-  const [detail, agents, allStagnant] = await Promise.all([
+  const [detail, agents, allStagnant, bgUrl] = await Promise.all([
     getRequirementDetail(c.env.DB, reqIdParam, now),
     listAgents(c.env.DB),
     listRequirements(c.env.DB, { stagnant_hours: stagnationHours }, now),
+    resolveLoginBgUrl(c.env.DB),
   ]);
   const { requirement: req, participants, artifacts, timeline } = detail;
 
@@ -1242,6 +1257,7 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
       agents={agents}
       stagnantCount={allStagnant.length}
       showLogout={showLogout}
+      bgUrl={bgUrl}
     >
       <div class="detail-layout">
         {/* Left Main Column */}
