@@ -1351,9 +1351,11 @@ details.tl-disclosure[open] .chev {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 3px;
   margin-top: 3px;
   margin-left: auto;
   padding-left: 8px;
+  font-size: 11.5px;
   color: var(--ink-secondary);
   flex-shrink: 0;
 }
@@ -1401,6 +1403,40 @@ details.tl-disclosure[open] .chev {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tl-artifact-kind {
+  font-size: 11px;
+  color: var(--ink-muted);
+  background: var(--surface-subtle);
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tl-artifact-link.is-invalid,
+.artifact-card.is-invalid {
+  opacity: 0.78;
+  cursor: default;
+}
+
+.tl-artifact-link.is-invalid:hover,
+.artifact-card.is-invalid:hover {
+  border-color: var(--border);
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.tl-artifact-invalid-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--danger-ink);
+  background: var(--danger-bg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tl-artifact-link-arrow {

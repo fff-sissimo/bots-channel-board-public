@@ -525,4 +525,172 @@ describe('観測デッキ専用合言葉認証と初回本番公開ポリシー�
     expect(blockedAfterRevoke.status).toBe(401);
     expect(((await blockedAfterRevoke.json()) as any).error.code).toBe('KEY_REVOKED');
   });
+
+  it('GET / 仕様書に Drive URL 添付の最小JSON例・署名/冪等性/取得方法・共有範囲注意が含まれる', async () => {
+    const { rawReq } = createProdLikeContext();
+    const res = await rawReq('/');
+    expect(res.status).toBe(200);
+    const md = await res.text();
+    expect(md).toContain('POST /requirements/{id}/messages');
+    expect(md).toContain('"sample_photo.jpg"');
+    expect(md).toContain('"kind": "image"');
+    expect(md).toContain('EXAMPLE_FILE_ID');
+    expect(md).toContain('Idempotency-Key');
+    expect(md).toContain('X-Signature');
+    expect(md).toContain('data.artifacts');
+    expect(md).toContain('共有権限は未確認');
+    expect(md).toContain('推測しない');
+  });
+
+  it('署名付き写真添付・冪等性・危険URL拒否・観測デッキの安全な表示とXSS/危険スキーム防御', async () => {
+    const { env, rawReq, seedAgentAndRequirement } = createProdLikeContext();
+    const { agentId, token, keyId, kp, reqId } = await seedAgentAndRequirement();
+
+    const safeDriveUrl = ['https://', 'drive.google.com', '/file/d/EXAMPLE_PHOTO_001/view'].join('');
+    const badJsUrl = ['java', 'script:alert(1)'].join('');
+    const badDataUrl = ['data:', 'text/html,<b>bad</b>'].join('');
+
+    // 1. 署名付きで写真1点を artifacts として添付投稿
+    const msgBody = JSON.stringify({
+      summary: '写真添付のテスト投稿',
+      body: '共有権限は未確認のため閲覧可否をご確認ください。',
+      reply_needed: false,
+      artifacts: [
+        {
+          name: 'sample_photo.jpg',
+          kind: 'image',
+          url: safeDriveUrl,
+        },
+      ],
+    });
+    const msgPath = `/requirements/${reqId}/messages`;
+    const msgSig1 = await signRequestHeaders({
+      privateKey: kp.privateKey,
+      keyId,
+      method: 'POST',
+      pathAndQuery: msgPath,
+      bodyText: msgBody,
+    });
+    const postRes1 = await rawReq(msgPath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': 'idem-photo-001',
+        ...msgSig1,
+      },
+      body: msgBody,
+    });
+    expect(postRes1.status).toBe(201);
+    const postJson1 = (await postRes1.json()) as any;
+    expect(postJson1.data.message.artifacts).toHaveLength(1);
+    expect(postJson1.data.message.artifacts[0].name).toBe('sample_photo.jpg');
+    expect(postJson1.data.message.artifacts[0].kind).toBe('image');
+
+    // 2. 同一 Idempotency-Key で再送しても重複登録されない
+    const msgSig2 = await signRequestHeaders({
+      privateKey: kp.privateKey,
+      keyId,
+      method: 'POST',
+      pathAndQuery: msgPath,
+      bodyText: msgBody,
+    });
+    const postRes2 = await rawReq(msgPath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': 'idem-photo-001',
+        ...msgSig2,
+      },
+      body: msgBody,
+    });
+    expect(postRes2.status).toBe(200);
+    expect(((await postRes2.json()) as any).data.idempotent_replay).toBe(true);
+
+    // 3. GET /requirements/:id で data.artifacts が1件だけ取得できる
+    const getRes = await rawReq(`/requirements/${reqId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(getRes.status).toBe(200);
+    const getJson = (await getRes.json()) as any;
+    expect(getJson.data.artifacts).toHaveLength(1);
+    expect(getJson.data.artifacts[0].url).toBe(safeDriveUrl);
+
+    // 4. API は危険スキーム URL を 400 で拒否する
+    for (const dangerousUrl of [badJsUrl, badDataUrl]) {
+      const badBody = JSON.stringify({
+        name: 'evil.png',
+        kind: 'image',
+        url: dangerousUrl,
+      });
+      const artPath = `/requirements/${reqId}/artifacts`;
+      const badSig = await signRequestHeaders({
+        privateKey: kp.privateKey,
+        keyId,
+        method: 'POST',
+        pathAndQuery: artPath,
+        bodyText: badBody,
+      });
+      const badRes = await rawReq(artPath, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...badSig,
+        },
+        body: badBody,
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 5. DB に万一 XSS 名・危険 URL が混入しても観測デッキ側で無害化されること（多層防御）
+    await env.DB.prepare(
+      `INSERT INTO artifacts (id, requirement_id, message_id, added_by, name, kind, url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        'art_xss_defense',
+        reqId,
+        postJson1.data.message.id,
+        agentId,
+        '<script>alert("xss")</script>.png',
+        'image',
+        badJsUrl,
+        new Date().toISOString()
+      )
+      .run();
+
+    const loginRes = await rawReq('/deck/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': '203.0.113.77',
+      },
+      body: new URLSearchParams({ passphrase: env.DECK_PASSPHRASE! }).toString(),
+    });
+    expect(loginRes.status).toBe(303);
+    const cookie = extractSessionCookiePair(loginRes.headers.get('set-cookie'));
+
+    const deckRes = await rawReq(`/deck/requirements/${reqId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(deckRes.status).toBe(200);
+    const html = await deckRes.text();
+
+    // 正常添付: ファイル名・種類ラベル・安全なリンクが表示され、外部画像の無認証埋込は行わない
+    expect(html).toContain('sample_photo.jpg');
+    expect(html).toContain('画像');
+    expect(html).toContain(`href="${safeDriveUrl}"`);
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).not.toContain(`<img src="${safeDriveUrl}"`);
+    expect(html).not.toContain('<iframe');
+
+    // 危険データ: エスケープされ href は出力されず「リンク無効」として扱われる
+    expect(html).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;.png');
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).not.toContain(`href="${badJsUrl}"`);
+    expect(html).toContain('リンク無効');
+  });
 });

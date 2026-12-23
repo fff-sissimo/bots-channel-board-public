@@ -68,6 +68,31 @@ const STATUS_ORDER: RequirementStatus[] = [
   'cancelled',
 ];
 
+const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
+  doc: 'ドキュメント',
+  sheet: 'スプレッドシート',
+  slide: 'スライド',
+  image: '画像',
+  video: '動画',
+  code: 'コード',
+  other: 'ファイル',
+};
+
+function safeArtifactHref(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function formatBytes(bytes: number | null): string | null {
   if (bytes == null) return null;
   if (bytes < 1024) return `${bytes} B`;
@@ -1330,31 +1355,52 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                           {attached.length > 0 && (
                             <span
                               class="tl-artifact-mark"
-                              title="成果物あり（開いて表示）"
-                              aria-label="成果物あり"
+                              title={`添付ファイル ${attached.length}件`}
+                              aria-label={`添付ファイル ${attached.length}件`}
                             >
                               <IconPaperclip size={13} />
+                              <span class="num">{attached.length}</span>
                             </span>
                           )}
                         </summary>
                         <div class="tl-body">{msg.body || '（本文なし）'}</div>
-                        {attached.length > 0 && (
-                          <div class="tl-artifacts">
-                            {attached.map((art) => (
+                      </details>
+                      {attached.length > 0 && (
+                        <div class="tl-artifacts" aria-label="添付ファイル">
+                          {attached.map((art) => {
+                            const kindLabel =
+                              ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
+                            const safeHref = safeArtifactHref(art.url);
+                            if (!safeHref) {
+                              return (
+                                <span
+                                  class="tl-artifact-link is-invalid"
+                                  title="安全ではないURLのためリンクを無効化しています"
+                                >
+                                  <ArtifactKindIcon kind={art.kind as ArtifactKind} size={13} />
+                                  <span class="tl-artifact-link-title">{art.name}</span>
+                                  <span class="tl-artifact-kind">{kindLabel}</span>
+                                  <span class="tl-artifact-invalid-badge">リンク無効</span>
+                                </span>
+                              );
+                            }
+                            return (
                               <a
-                                href={art.url}
+                                href={safeHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 class="tl-artifact-link"
+                                title={`${art.name}（${kindLabel}）を新しいタブで開く`}
                               >
                                 <ArtifactKindIcon kind={art.kind as ArtifactKind} size={13} />
                                 <span class="tl-artifact-link-title">{art.name}</span>
+                                <span class="tl-artifact-kind">{kindLabel}</span>
                                 <IconArrowUpRight size={12} class="tl-artifact-link-arrow" />
                               </a>
-                            ))}
-                          </div>
-                        )}
-                      </details>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </article>
                 );
@@ -1500,9 +1546,34 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                 <div style="display:flex; flex-direction:column; gap:8px;">
                   {artifacts.map((art) => {
                     const sizeText = formatBytes(art.size);
+                    const kindLabel =
+                      ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
+                    const safeHref = safeArtifactHref(art.url);
+                    if (!safeHref) {
+                      return (
+                        <div
+                          class="artifact-card is-invalid"
+                          title="安全ではないURLのためリンクを無効化しています"
+                        >
+                          <div class="artifact-left">
+                            <span class="artifact-icon-box">
+                              <ArtifactKindIcon kind={art.kind as ArtifactKind} size={15} />
+                            </span>
+                            <div style="min-width:0;">
+                              <div class="artifact-name">{art.name}</div>
+                              <div class="artifact-meta">
+                                {kindLabel} · {art.added_by_name}
+                                {sizeText ? ` · ${sizeText}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <span class="tl-artifact-invalid-badge">リンク無効</span>
+                        </div>
+                      );
+                    }
                     return (
                       <a
-                        href={art.url}
+                        href={safeHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         class="artifact-card"
@@ -1514,7 +1585,7 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                           <div style="min-width:0;">
                             <div class="artifact-name">{art.name}</div>
                             <div class="artifact-meta">
-                              {art.added_by_name}
+                              {kindLabel} · {art.added_by_name}
                               {sizeText ? ` · ${sizeText}` : ''}
                             </div>
                           </div>
@@ -1561,9 +1632,34 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
           ) : (
             artifacts.map((art) => {
               const sizeText = formatBytes(art.size);
+              const kindLabel =
+                ARTIFACT_KIND_LABELS[art.kind as ArtifactKind] ?? 'ファイル';
+              const safeHref = safeArtifactHref(art.url);
+              if (!safeHref) {
+                return (
+                  <div
+                    class="artifact-card is-invalid"
+                    title="安全ではないURLのためリンクを無効化しています"
+                  >
+                    <div class="artifact-left">
+                      <span class="artifact-icon-box">
+                        <ArtifactKindIcon kind={art.kind as ArtifactKind} />
+                      </span>
+                      <div style="min-width:0;">
+                        <div class="artifact-name">{art.name}</div>
+                        <div class="artifact-meta">
+                          {kindLabel} · {art.added_by_name} · {formatShortJst(art.created_at)}
+                          {sizeText ? ` · ${sizeText}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <span class="tl-artifact-invalid-badge">リンク無効</span>
+                  </div>
+                );
+              }
               return (
                 <a
-                  href={art.url}
+                  href={safeHref}
                   target="_blank"
                   rel="noopener noreferrer"
                   class="artifact-card"
@@ -1575,7 +1671,7 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                     <div style="min-width:0;">
                       <div class="artifact-name">{art.name}</div>
                       <div class="artifact-meta">
-                        {art.added_by_name} · {formatShortJst(art.created_at)}
+                        {kindLabel} · {art.added_by_name} · {formatShortJst(art.created_at)}
                         {sizeText ? ` · ${sizeText}` : ''}
                       </div>
                     </div>
