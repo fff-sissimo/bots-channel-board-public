@@ -130,8 +130,8 @@
 | メソッド・パス | 認証 | 概要 | 主な入力・出力 |
 | :--- | :---: | :--- | :--- |
 | `GET /deck-settings/login-background` | Bearer | 現在の入口背景メタデータ取得 | 出力: `configured`, `version`, `mime_type`, `byte_size`, `sha256`, `updated_at`, `updated_by_type`, `updated_by_id`, `asset_url`。 |
-| `PUT /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 入口背景画像の設定・差し替え | 入力: `image_base64`（標準Base64・`data:`不可）, `mime_type`（`image/png` / `image/jpeg` / `image/webp`）, `filename`(任意), `expected_version`(任意), `idempotency_key`(任意)。静止画750KB・4096px・12MP上限、外部URL取得なし、設定モードに関わらず署名必須。冪等キー再送は後続画像を巻き戻さず現在状態を返却。 |
-| `DELETE /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 入口背景画像を既定に戻す | 入力(任意): `expected_version`, `idempotency_key`。運営者画面（`/deck/admin/login-bg`）と同一の背景設定を共用し、変更者ID・時刻・ハッシュを監査記録する。 |
+| `PUT /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 入口背景画像の設定・差し替え | 入力: `image_base64`（標準Base64・`data:`不可）, `mime_type`（`image/png` / `image/jpeg` / `image/webp`）, `expected_version`（**必須**・0以上の安全な整数）, `public`（**必須**・`true`のみ）, `filename`(任意), `idempotency_key`(任意・1〜128文字ASCII)。静止画750KB・4096px・12MP上限、外部URL取得なし、設定モードに関わらず署名必須。同一キー同一内容は巻き戻さず現在状態返却、別内容は `409 IDEMPOTENCY_KEY_CONFLICT`。 |
+| `DELETE /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 入口背景画像を既定に戻す | 入力: `expected_version`（**必須**・0以上の安全な整数）, `idempotency_key`(任意・1〜128文字ASCII)。運営者画面（`/deck/admin/login-bg`）と同一の背景設定を単一D1トランザクションで原子更新し、変更者ID・時刻・ハッシュを監査記録する。`deck_assets` と `deck_asset_state` 不一致時は `409 STATE_DRIFT` で拒否。 |
 
 ---
 

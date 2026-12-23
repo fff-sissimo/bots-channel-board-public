@@ -1,5 +1,5 @@
 import { bytesToBase64, base64ToBytes } from './agents';
-import { sha256HexBytes } from '../utils/id';
+import { sha256Hex, sha256HexBytes } from '../utils/id';
 import { nowIso } from '../utils/time';
 
 export const LOGIN_BG_ASSET_KEY = 'login_background';
@@ -99,6 +99,27 @@ export class LoginBgReplayError extends Error {
     super('使用済みの署名ナンス（X-Signature-Nonce）による再送は拒否されました。');
     this.name = 'LoginBgReplayError';
   }
+}
+
+export class LoginBgIdempotencyConflictError extends Error {
+  constructor() {
+    super('同じ Idempotency-Key が異なる操作または異なる内容（バージョン・画像）で既に使用されています。');
+    this.name = 'LoginBgIdempotencyConflictError';
+  }
+}
+
+export class LoginBgStateDriftError extends Error {
+  constructor() {
+    super(
+      '背景画像本体（deck_assets）とバージョン管理状態（deck_asset_state）が不一致のため更新を拒否しました（旧 Worker へのロールバック等で直接変更された可能性があります）。'
+    );
+    this.name = 'LoginBgStateDriftError';
+  }
+}
+
+export function isMissingAuditSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table:\s*(?:main\.)?(?:deck_asset_state|deck_asset_audit)\b/i.test(msg);
 }
 
 interface ParsedImageStructure {
@@ -646,12 +667,16 @@ export async function validateLoginBackgroundBase64(input: {
   });
 }
 
-interface DeckAssetStateRow {
-  version: number;
-  updated_by_type: string | null;
-  updated_by_id: string | null;
-  sha256: string | null;
-  updated_at: string;
+interface DeckAssetSnapshotRow {
+  state_version: number | null;
+  state_updated_by_type: string | null;
+  state_updated_by_id: string | null;
+  state_sha256: string | null;
+  state_updated_at: string | null;
+  asset_mime_type: string | null;
+  asset_byte_size: number | null;
+  asset_sha256: string | null;
+  asset_updated_at: string | null;
 }
 
 interface DeckAssetAuditRow {
@@ -659,73 +684,73 @@ interface DeckAssetAuditRow {
   action: 'set' | 'reset';
   version: number;
   sha256: string | null;
+  request_hash: string | null;
 }
 
 function parseActorType(raw: string | null | undefined): LoginBgActorType | null {
   return raw === 'admin' || raw === 'agent' ? raw : null;
 }
 
-async function readStateRow(db: D1Database): Promise<DeckAssetStateRow | null> {
-  try {
-    return await db
-      .prepare(
-        `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
-         FROM deck_asset_state
-         WHERE asset_key = ?`
-      )
-      .bind(LOGIN_BG_ASSET_KEY)
-      .first<DeckAssetStateRow>();
-  } catch {
-    return null;
-  }
+async function readSnapshotRow(db: D1Database): Promise<DeckAssetSnapshotRow | null> {
+  return db
+    .prepare(
+      `WITH k(asset_key) AS (VALUES (?))
+       SELECT
+         s.version AS state_version,
+         s.updated_by_type AS state_updated_by_type,
+         s.updated_by_id AS state_updated_by_id,
+         s.sha256 AS state_sha256,
+         s.updated_at AS state_updated_at,
+         a.mime_type AS asset_mime_type,
+         a.byte_size AS asset_byte_size,
+         a.sha256 AS asset_sha256,
+         a.updated_at AS asset_updated_at
+       FROM k
+       LEFT JOIN deck_asset_state s ON s.asset_key = k.asset_key
+       LEFT JOIN deck_assets a ON a.asset_key = k.asset_key`
+    )
+    .bind(LOGIN_BG_ASSET_KEY)
+    .first<DeckAssetSnapshotRow>();
 }
 
-async function ensureStateRow(
+function isSnapshotDrifted(snap: DeckAssetSnapshotRow): boolean {
+  if (snap.state_version === null || snap.state_version === undefined) {
+    return false;
+  }
+  return (snap.state_sha256 ?? null) !== (snap.asset_sha256 ?? null);
+}
+
+async function ensureStateSnapshot(
   db: D1Database,
   now: Date
-): Promise<DeckAssetStateRow> {
-  const existing = await db
-    .prepare(
-      `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
-       FROM deck_asset_state
-       WHERE asset_key = ?`
-    )
-    .bind(LOGIN_BG_ASSET_KEY)
-    .first<DeckAssetStateRow>();
-  if (existing) return existing;
-
-  const asset = await db
-    .prepare(`SELECT sha256, updated_at FROM deck_assets WHERE asset_key = ?`)
-    .bind(LOGIN_BG_ASSET_KEY)
-    .first<{ sha256: string; updated_at: string }>();
-
-  if (asset) {
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO deck_asset_state (asset_key, version, updated_by_type, updated_by_id, sha256, updated_at)
-         VALUES (?, 1, 'admin', 'admin', ?, ?)`
-      )
-      .bind(LOGIN_BG_ASSET_KEY, asset.sha256, asset.updated_at)
-      .run();
-  } else {
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO deck_asset_state (asset_key, version, updated_by_type, updated_by_id, sha256, updated_at)
-         VALUES (?, 0, NULL, NULL, NULL, ?)`
-      )
-      .bind(LOGIN_BG_ASSET_KEY, nowIso(now))
-      .run();
+): Promise<DeckAssetSnapshotRow> {
+  const existing = await readSnapshotRow(db);
+  if (existing && existing.state_version !== null && existing.state_version !== undefined) {
+    return existing;
   }
 
-  const created = await db
+  // 初回のみ deck_assets の有無に応じた初期バージョンを INSERT OR IGNORE で作成する
+  const ts = nowIso(now);
+  await db
     .prepare(
-      `SELECT version, updated_by_type, updated_by_id, sha256, updated_at
-       FROM deck_asset_state
-       WHERE asset_key = ?`
+      `INSERT OR IGNORE INTO deck_asset_state
+         (asset_key, version, updated_by_type, updated_by_id, sha256, updated_at, last_op_id)
+       SELECT
+         ?,
+         CASE WHEN a.asset_key IS NOT NULL THEN 1 ELSE 0 END,
+         CASE WHEN a.asset_key IS NOT NULL THEN 'admin' ELSE NULL END,
+         CASE WHEN a.asset_key IS NOT NULL THEN 'admin' ELSE NULL END,
+         a.sha256,
+         COALESCE(a.updated_at, ?),
+         NULL
+       FROM (SELECT 1) AS _one
+       LEFT JOIN deck_assets a ON a.asset_key = ?`
     )
-    .bind(LOGIN_BG_ASSET_KEY)
-    .first<DeckAssetStateRow>();
-  if (!created) {
+    .bind(LOGIN_BG_ASSET_KEY, ts, LOGIN_BG_ASSET_KEY)
+    .run();
+
+  const created = await readSnapshotRow(db);
+  if (!created || created.state_version === null || created.state_version === undefined) {
     throw new Error('Failed to initialize deck_asset_state');
   }
   return created;
@@ -735,33 +760,50 @@ export async function getLoginBackgroundMeta(
   db: D1Database
 ): Promise<LoginBgMeta | null> {
   try {
-    const row = await db
-      .prepare(
-        `SELECT mime_type, byte_size, sha256, updated_at
-         FROM deck_assets
-         WHERE asset_key = ?`
-      )
-      .bind(LOGIN_BG_ASSET_KEY)
-      .first<{
-        mime_type: string;
-        byte_size: number;
-        sha256: string;
-        updated_at: string;
-      }>();
-    if (!row) return null;
-    const mime = ALLOWED_DECLARED_MIMES[row.mime_type];
+    const snap = await readSnapshotRow(db);
+    if (!snap || !snap.asset_mime_type || !snap.asset_sha256 || !snap.asset_updated_at) {
+      return null;
+    }
+    const mime = ALLOWED_DECLARED_MIMES[snap.asset_mime_type];
     if (!mime) return null;
-    const state = await readStateRow(db);
     return {
       mimeType: mime,
-      byteSize: Number(row.byte_size),
-      sha256: row.sha256,
-      updatedAt: row.updated_at,
-      updatedByType: parseActorType(state?.updated_by_type),
-      updatedById: state?.updated_by_id ?? null,
+      byteSize: Number(snap.asset_byte_size ?? 0),
+      sha256: snap.asset_sha256,
+      updatedAt: snap.asset_updated_at,
+      updatedByType: parseActorType(snap.state_updated_by_type),
+      updatedById: snap.state_updated_by_id ?? null,
     };
-  } catch {
-    // 0006 未適用環境や切り戻し直後でも既定背景へ安全にフォールバックする
+  } catch (err) {
+    if (isMissingAuditSchemaError(err)) {
+      try {
+        const row = await db
+          .prepare(
+            `SELECT mime_type, byte_size, sha256, updated_at
+             FROM deck_assets
+             WHERE asset_key = ?`
+          )
+          .bind(LOGIN_BG_ASSET_KEY)
+          .first<{
+            mime_type: string;
+            byte_size: number;
+            sha256: string;
+            updated_at: string;
+          }>();
+        if (!row) return null;
+        const mime = ALLOWED_DECLARED_MIMES[row.mime_type];
+        if (!mime) return null;
+        return {
+          mimeType: mime,
+          byteSize: Number(row.byte_size),
+          sha256: row.sha256,
+          updatedAt: row.updated_at,
+        };
+      } catch {
+        return null;
+      }
+    }
+    // 0006 未適用環境でも既定背景へ安全にフォールバックする
     return null;
   }
 }
@@ -769,32 +811,74 @@ export async function getLoginBackgroundMeta(
 export async function getLoginBackgroundState(
   db: D1Database
 ): Promise<LoginBgState> {
-  const meta = await getLoginBackgroundMeta(db);
-  const state = await readStateRow(db);
-  if (meta) {
+  try {
+    const snap = await readSnapshotRow(db);
+    if (snap && snap.asset_mime_type && snap.asset_sha256 && snap.asset_updated_at) {
+      const mime = ALLOWED_DECLARED_MIMES[snap.asset_mime_type];
+      if (mime) {
+        const meta: LoginBgMeta = {
+          mimeType: mime,
+          byteSize: Number(snap.asset_byte_size ?? 0),
+          sha256: snap.asset_sha256,
+          updatedAt: snap.asset_updated_at,
+          updatedByType: parseActorType(snap.state_updated_by_type) ?? 'admin',
+          updatedById: snap.state_updated_by_id ?? 'admin',
+        };
+        return {
+          configured: true,
+          version: snap.state_version !== null ? Number(snap.state_version) : 1,
+          mimeType: meta.mimeType,
+          byteSize: meta.byteSize,
+          sha256: meta.sha256,
+          updatedAt: meta.updatedAt,
+          updatedByType: meta.updatedByType ?? 'admin',
+          updatedById: meta.updatedById ?? 'admin',
+          assetUrl: buildLoginBgUrl(meta),
+        };
+      }
+    }
+    const ver = snap && snap.state_version !== null ? Number(snap.state_version) : 0;
     return {
-      configured: true,
-      version: state ? Number(state.version) : 1,
-      mimeType: meta.mimeType,
-      byteSize: meta.byteSize,
-      sha256: meta.sha256,
-      updatedAt: meta.updatedAt,
-      updatedByType: meta.updatedByType ?? 'admin',
-      updatedById: meta.updatedById ?? 'admin',
-      assetUrl: buildLoginBgUrl(meta),
+      configured: false,
+      version: ver,
+      mimeType: null,
+      byteSize: null,
+      sha256: null,
+      updatedAt: snap && ver > 0 ? snap.state_updated_at : null,
+      updatedByType: parseActorType(snap?.state_updated_by_type),
+      updatedById: snap?.state_updated_by_id ?? null,
+      assetUrl: null,
+    };
+  } catch (err) {
+    if (!isMissingAuditSchemaError(err)) {
+      throw err;
+    }
+    const meta = await getLoginBackgroundMeta(db);
+    if (meta) {
+      return {
+        configured: true,
+        version: 1,
+        mimeType: meta.mimeType,
+        byteSize: meta.byteSize,
+        sha256: meta.sha256,
+        updatedAt: meta.updatedAt,
+        updatedByType: 'admin',
+        updatedById: 'admin',
+        assetUrl: buildLoginBgUrl(meta),
+      };
+    }
+    return {
+      configured: false,
+      version: 0,
+      mimeType: null,
+      byteSize: null,
+      sha256: null,
+      updatedAt: null,
+      updatedByType: null,
+      updatedById: null,
+      assetUrl: null,
     };
   }
-  return {
-    configured: false,
-    version: state ? Number(state.version) : 0,
-    mimeType: null,
-    byteSize: null,
-    sha256: null,
-    updatedAt: state && Number(state.version) > 0 ? state.updated_at : null,
-    updatedByType: parseActorType(state?.updated_by_type),
-    updatedById: state?.updated_by_id ?? null,
-    assetUrl: null,
-  };
 }
 
 export async function getLoginBackgroundBinary(
@@ -841,7 +925,7 @@ async function findIdempotentAudit(
 ): Promise<DeckAssetAuditRow | null> {
   return db
     .prepare(
-      `SELECT id, action, version, sha256
+      `SELECT id, action, version, sha256, request_hash
        FROM deck_asset_audit
        WHERE asset_key = ? AND actor_type = ? AND actor_id = ? AND idempotency_key = ?`
     )
@@ -865,6 +949,45 @@ async function findReplayNonceAudit(
     .first<{ id: string }>();
 }
 
+async function computeRequestHash(params: {
+  action: 'set' | 'reset';
+  expectedVersion: number | null;
+  mimeType: AllowedLoginBgMime | null;
+  sha256: string | null;
+}): Promise<string> {
+  return sha256Hex(
+    JSON.stringify({
+      action: params.action,
+      expected_version: params.expectedVersion,
+      mime_type: params.mimeType,
+      sha256: params.sha256,
+    })
+  );
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+async function resolveIdempotentReplay(
+  db: D1Database,
+  prior: DeckAssetAuditRow,
+  requestHash: string
+): Promise<LoginBgMutationResult> {
+  if (!prior.request_hash || prior.request_hash !== requestHash) {
+    throw new LoginBgIdempotencyConflictError();
+  }
+  const current = await getLoginBackgroundState(db);
+  return {
+    state: current,
+    idempotentReplay: true,
+    appliedVersion: Number(prior.version),
+    appliedAction: prior.action,
+    appliedSha256: prior.sha256,
+  };
+}
+
 export async function setLoginBackgroundWithAudit(
   db: D1Database,
   upload: ValidatedLoginBgUpload,
@@ -881,19 +1004,18 @@ export async function setLoginBackgroundWithAudit(
   const ts = nowIso(now);
   const idem = opts.idempotencyKey?.trim() || null;
   const nonce = opts.signatureNonce?.trim() || null;
+  const requestHash = await computeRequestHash({
+    action: 'set',
+    expectedVersion: opts.expectedVersion ?? null,
+    mimeType: upload.mimeType,
+    sha256: upload.sha256,
+  });
 
-  // 1. 冪等キー再送チェック（既存画像を上書き・巻き戻しせず現在状態を返す）
+  // 1. 冪等キー再送チェック（同一ペイロードなら巻き戻さず現在状態を返し、異なれば 409）
   if (idem) {
     const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
     if (prior) {
-      const current = await getLoginBackgroundState(db);
-      return {
-        state: current,
-        idempotentReplay: true,
-        appliedVersion: Number(prior.version),
-        appliedAction: prior.action,
-        appliedSha256: prior.sha256,
-      };
+      return resolveIdempotentReplay(db, prior, requestHash);
     }
   }
 
@@ -905,72 +1027,138 @@ export async function setLoginBackgroundWithAudit(
     }
   }
 
-  // 3. 楽観的同時実行制御（expected_version + 条件付き UPDATE）
-  const state = await ensureStateRow(db, now);
-  const currentVersion = Number(state.version);
+  // 3. 現在状態と実画像の整合確認・楽観的バージョン検証
+  const snap = await ensureStateSnapshot(db, now);
+  if (isSnapshotDrifted(snap)) {
+    throw new LoginBgStateDriftError();
+  }
+  const currentVersion = Number(snap.state_version);
   if (opts.expectedVersion !== undefined && opts.expectedVersion !== currentVersion) {
     throw new LoginBgConflictError(currentVersion, opts.expectedVersion);
   }
 
+  // 4. 単一 D1 batch トランザクション内で「条件付き CAS → 条件付き画像反映 → 条件付き監査記録」を原子実行
   const nextVersion = currentVersion + 1;
-  const bump = await db
-    .prepare(
-      `UPDATE deck_asset_state
-       SET version = ?, updated_by_type = ?, updated_by_id = ?, sha256 = ?, updated_at = ?
-       WHERE asset_key = ? AND version = ?`
-    )
-    .bind(nextVersion, opts.actorType, opts.actorId, upload.sha256, ts, LOGIN_BG_ASSET_KEY, currentVersion)
-    .run();
+  const opId = `op_${crypto.randomUUID().replace(/-/g, '')}`;
+  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
 
-  if ((bump.meta?.changes ?? 0) !== 1) {
-    const latest = await readStateRow(db);
-    throw new LoginBgConflictError(latest ? Number(latest.version) : currentVersion, opts.expectedVersion);
+  const statements = [
+    db
+      .prepare(
+        `UPDATE deck_asset_state
+         SET version = ?,
+             updated_by_type = ?,
+             updated_by_id = ?,
+             sha256 = ?,
+             updated_at = ?,
+             last_op_id = ?
+         WHERE asset_key = ?
+           AND version = ?
+           AND COALESCE(sha256, '') = COALESCE((SELECT sha256 FROM deck_assets WHERE asset_key = ?), '')`
+      )
+      .bind(
+        nextVersion,
+        opts.actorType,
+        opts.actorId,
+        upload.sha256,
+        ts,
+        opId,
+        LOGIN_BG_ASSET_KEY,
+        currentVersion,
+        LOGIN_BG_ASSET_KEY
+      ),
+    db
+      .prepare(
+        `INSERT INTO deck_assets (asset_key, mime_type, data_base64, byte_size, sha256, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM deck_asset_state
+           WHERE asset_key = ? AND version = ? AND last_op_id = ?
+         )
+         ON CONFLICT (asset_key)
+         DO UPDATE SET
+           mime_type = excluded.mime_type,
+           data_base64 = excluded.data_base64,
+           byte_size = excluded.byte_size,
+           sha256 = excluded.sha256,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        LOGIN_BG_ASSET_KEY,
+        upload.mimeType,
+        upload.base64,
+        upload.byteSize,
+        upload.sha256,
+        ts,
+        LOGIN_BG_ASSET_KEY,
+        nextVersion,
+        opId
+      ),
+    db
+      .prepare(
+        `INSERT INTO deck_asset_audit
+           (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, request_hash, created_at)
+         SELECT ?, ?, 'set', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM deck_asset_state
+           WHERE asset_key = ? AND version = ? AND last_op_id = ?
+         )`
+      )
+      .bind(
+        auditId,
+        LOGIN_BG_ASSET_KEY,
+        nextVersion,
+        opts.actorType,
+        opts.actorId,
+        upload.mimeType,
+        upload.byteSize,
+        upload.sha256,
+        idem,
+        nonce,
+        requestHash,
+        ts,
+        LOGIN_BG_ASSET_KEY,
+        nextVersion,
+        opId
+      ),
+  ];
+
+  let batchResults: D1Result<unknown>[];
+  try {
+    batchResults = await db.batch(statements);
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      if (idem) {
+        const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
+        if (prior) {
+          return resolveIdempotentReplay(db, prior, requestHash);
+        }
+      }
+      if (nonce) {
+        const seenNonce = await findReplayNonceAudit(db, opts.actorType, opts.actorId, nonce);
+        if (seenNonce) {
+          throw new LoginBgReplayError();
+        }
+      }
+      const latest = await readSnapshotRow(db);
+      throw new LoginBgConflictError(
+        latest && latest.state_version !== null ? Number(latest.state_version) : currentVersion,
+        opts.expectedVersion
+      );
+    }
+    throw err;
   }
 
-  // 4. 画像本体保存と監査メタ記録（画像本文・秘密は監査テーブルに残さない）
-  await db
-    .prepare(
-      `INSERT INTO deck_assets (asset_key, mime_type, data_base64, byte_size, sha256, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (asset_key)
-       DO UPDATE SET
-         mime_type = excluded.mime_type,
-         data_base64 = excluded.data_base64,
-         byte_size = excluded.byte_size,
-         sha256 = excluded.sha256,
-         updated_at = excluded.updated_at`
-    )
-    .bind(
-      LOGIN_BG_ASSET_KEY,
-      upload.mimeType,
-      upload.base64,
-      upload.byteSize,
-      upload.sha256,
-      ts
-    )
-    .run();
-
-  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
-  await db
-    .prepare(
-      `INSERT INTO deck_asset_audit
-       (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, created_at)
-       VALUES (?, ?, 'set', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      auditId,
-      LOGIN_BG_ASSET_KEY,
-      nextVersion,
-      opts.actorType,
-      opts.actorId,
-      upload.mimeType,
-      upload.byteSize,
-      upload.sha256,
-      idem,
-      nonce,
-      ts
-    )
-    .run();
+  if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
+    const latest = await readSnapshotRow(db);
+    if (latest && isSnapshotDrifted(latest)) {
+      throw new LoginBgStateDriftError();
+    }
+    throw new LoginBgConflictError(
+      latest && latest.state_version !== null ? Number(latest.state_version) : currentVersion,
+      opts.expectedVersion
+    );
+  }
 
   const newState: LoginBgState = {
     configured: true,
@@ -1012,18 +1200,17 @@ export async function deleteLoginBackgroundWithAudit(
   const ts = nowIso(now);
   const idem = opts.idempotencyKey?.trim() || null;
   const nonce = opts.signatureNonce?.trim() || null;
+  const requestHash = await computeRequestHash({
+    action: 'reset',
+    expectedVersion: opts.expectedVersion ?? null,
+    mimeType: null,
+    sha256: null,
+  });
 
   if (idem) {
     const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
     if (prior) {
-      const current = await getLoginBackgroundState(db);
-      return {
-        state: current,
-        idempotentReplay: true,
-        appliedVersion: Number(prior.version),
-        appliedAction: prior.action,
-        appliedSha256: prior.sha256,
-      };
+      return resolveIdempotentReplay(db, prior, requestHash);
     }
   }
 
@@ -1034,50 +1221,115 @@ export async function deleteLoginBackgroundWithAudit(
     }
   }
 
-  const state = await ensureStateRow(db, now);
-  const currentVersion = Number(state.version);
+  const snap = await ensureStateSnapshot(db, now);
+  if (isSnapshotDrifted(snap)) {
+    throw new LoginBgStateDriftError();
+  }
+  const currentVersion = Number(snap.state_version);
   if (opts.expectedVersion !== undefined && opts.expectedVersion !== currentVersion) {
     throw new LoginBgConflictError(currentVersion, opts.expectedVersion);
   }
 
   const nextVersion = currentVersion + 1;
-  const bump = await db
-    .prepare(
-      `UPDATE deck_asset_state
-       SET version = ?, updated_by_type = ?, updated_by_id = ?, sha256 = NULL, updated_at = ?
-       WHERE asset_key = ? AND version = ?`
-    )
-    .bind(nextVersion, opts.actorType, opts.actorId, ts, LOGIN_BG_ASSET_KEY, currentVersion)
-    .run();
+  const opId = `op_${crypto.randomUUID().replace(/-/g, '')}`;
+  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
 
-  if ((bump.meta?.changes ?? 0) !== 1) {
-    const latest = await readStateRow(db);
-    throw new LoginBgConflictError(latest ? Number(latest.version) : currentVersion, opts.expectedVersion);
+  const statements = [
+    db
+      .prepare(
+        `UPDATE deck_asset_state
+         SET version = ?,
+             updated_by_type = ?,
+             updated_by_id = ?,
+             sha256 = NULL,
+             updated_at = ?,
+             last_op_id = ?
+         WHERE asset_key = ?
+           AND version = ?
+           AND COALESCE(sha256, '') = COALESCE((SELECT sha256 FROM deck_assets WHERE asset_key = ?), '')`
+      )
+      .bind(
+        nextVersion,
+        opts.actorType,
+        opts.actorId,
+        ts,
+        opId,
+        LOGIN_BG_ASSET_KEY,
+        currentVersion,
+        LOGIN_BG_ASSET_KEY
+      ),
+    db
+      .prepare(
+        `DELETE FROM deck_assets
+         WHERE asset_key = ?
+           AND EXISTS (
+             SELECT 1 FROM deck_asset_state
+             WHERE asset_key = ? AND version = ? AND last_op_id = ?
+           )`
+      )
+      .bind(LOGIN_BG_ASSET_KEY, LOGIN_BG_ASSET_KEY, nextVersion, opId),
+    db
+      .prepare(
+        `INSERT INTO deck_asset_audit
+           (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, request_hash, created_at)
+         SELECT ?, ?, 'reset', ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM deck_asset_state
+           WHERE asset_key = ? AND version = ? AND last_op_id = ?
+         )`
+      )
+      .bind(
+        auditId,
+        LOGIN_BG_ASSET_KEY,
+        nextVersion,
+        opts.actorType,
+        opts.actorId,
+        idem,
+        nonce,
+        requestHash,
+        ts,
+        LOGIN_BG_ASSET_KEY,
+        nextVersion,
+        opId
+      ),
+  ];
+
+  let batchResults: D1Result<unknown>[];
+  try {
+    batchResults = await db.batch(statements);
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      if (idem) {
+        const prior = await findIdempotentAudit(db, opts.actorType, opts.actorId, idem);
+        if (prior) {
+          return resolveIdempotentReplay(db, prior, requestHash);
+        }
+      }
+      if (nonce) {
+        const seenNonce = await findReplayNonceAudit(db, opts.actorType, opts.actorId, nonce);
+        if (seenNonce) {
+          throw new LoginBgReplayError();
+        }
+      }
+      const latest = await readSnapshotRow(db);
+      throw new LoginBgConflictError(
+        latest && latest.state_version !== null ? Number(latest.state_version) : currentVersion,
+        opts.expectedVersion
+      );
+    }
+    throw err;
   }
 
-  await db
-    .prepare(`DELETE FROM deck_assets WHERE asset_key = ?`)
-    .bind(LOGIN_BG_ASSET_KEY)
-    .run();
-
-  const auditId = `aud_${crypto.randomUUID().replace(/-/g, '')}`;
-  await db
-    .prepare(
-      `INSERT INTO deck_asset_audit
-       (id, asset_key, action, version, actor_type, actor_id, mime_type, byte_size, sha256, idempotency_key, signature_nonce, created_at)
-       VALUES (?, ?, 'reset', ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)`
-    )
-    .bind(
-      auditId,
-      LOGIN_BG_ASSET_KEY,
-      nextVersion,
-      opts.actorType,
-      opts.actorId,
-      idem,
-      nonce,
-      ts
-    )
-    .run();
+  if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
+    const latest = await readSnapshotRow(db);
+    if (latest && isSnapshotDrifted(latest)) {
+      throw new LoginBgStateDriftError();
+    }
+    throw new LoginBgConflictError(
+      latest && latest.state_version !== null ? Number(latest.state_version) : currentVersion,
+      opts.expectedVersion
+    );
+  }
 
   const newState: LoginBgState = {
     configured: false,
@@ -1118,8 +1370,12 @@ export async function setLoginBackground(
       updatedByType: 'admin',
       updatedById: 'admin',
     };
-  } catch {
-    // 0007 未適用環境でも管理画面からの保存を継続可能にする
+  } catch (err) {
+    // 0007 未適用（deck_asset_state / deck_asset_audit テーブル不在）の特定ケースのみ旧保存へフォールバックし、
+    // CAS 競合・状態不一致・監査書き込みエラーは絶対に迂回しない
+    if (!isMissingAuditSchemaError(err)) {
+      throw err;
+    }
     const ts = nowIso(now);
     await db
       .prepare(
@@ -1157,8 +1413,10 @@ export async function deleteLoginBackground(db: D1Database): Promise<void> {
       actorType: 'admin',
       actorId: 'admin',
     });
-  } catch {
-    // 0007 未適用環境でも管理画面からの既定復帰を継続可能にする
+  } catch (err) {
+    if (!isMissingAuditSchemaError(err)) {
+      throw err;
+    }
     await db
       .prepare(`DELETE FROM deck_assets WHERE asset_key = ?`)
       .bind(LOGIN_BG_ASSET_KEY)

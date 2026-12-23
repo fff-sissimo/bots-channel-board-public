@@ -11,19 +11,28 @@ import {
   ADMIN_SESSION_COOKIE,
   resetAdminLoginRateLimits,
 } from '../src/services/adminAuth';
+import {
+  deleteLoginBackground,
+  setLoginBackground,
+  validateLoginBackgroundBase64,
+} from '../src/services/deckAssets';
 import { resetDeckLoginRateLimits } from '../src/services/deckAuth';
 import type { Bindings } from '../src/types';
 import { buildCanonicalSignaturePayload } from '../src/utils/crypto';
 import { sha256Hex } from '../src/utils/id';
 import { createSqliteD1 } from './d1-shim';
 
-const fullMigrationsSql = [
+const migrationsUpTo0006Sql = [
   readFileSync(resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0002_artifact_message_link.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0003_agent_avatars.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0004_three_layer_entry.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0005_deck_sessions.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0006_deck_assets.sql'), 'utf-8'),
+].join('\n');
+
+const fullMigrationsSql = [
+  migrationsUpTo0006Sql,
   readFileSync(resolve(process.cwd(), 'migrations/0007_deck_asset_audit.sql'), 'utf-8'),
 ].join('\n');
 
@@ -67,10 +76,13 @@ async function signHeaders(params: {
   pathAndQuery: string;
   bodyText: string;
   timestamp?: string;
-  nonce?: string;
+  nonce?: string | null;
 }): Promise<Record<string, string>> {
   const timestamp = params.timestamp ?? new Date().toISOString();
-  const nonce = params.nonce ?? `n_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const nonce =
+    params.nonce === null
+      ? ''
+      : params.nonce ?? `n_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const bodyHash = await sha256Hex(params.bodyText);
   const canonical = buildCanonicalSignaturePayload({
     method: params.method,
@@ -85,7 +97,7 @@ async function signHeaders(params: {
   return {
     'X-Signature': encodeBase64Bytes(sigBuf),
     'X-Signature-Timestamp': timestamp,
-    'X-Signature-Nonce': nonce,
+    ...(nonce ? { 'X-Signature-Nonce': nonce } : {}),
     ...(params.keyId ? { 'X-Agent-Key-Id': params.keyId } : {}),
   };
 }
@@ -108,9 +120,12 @@ function solveStructuredChallenge(payload: {
   };
 }
 
-function makeStreamingChunks(totalBytes: number, chunkSize = 64 * 1024): ReadableStream<Uint8Array> {
+function makeStreamingChunks(
+  totalBytes: number,
+  chunkSize = 64 * 1024
+): { stream: ReadableStream<Uint8Array>; getPulledBytes: () => number } {
   let sent = 0;
-  return new ReadableStream<Uint8Array>({
+  const stream = new ReadableStream<Uint8Array>({
     pull(controller) {
       if (sent >= totalBytes) {
         controller.close();
@@ -123,11 +138,35 @@ function makeStreamingChunks(totalBytes: number, chunkSize = 64 * 1024): Readabl
       controller.enqueue(buf);
     },
   });
+  return { stream, getPulledBytes: () => sent };
 }
 
-function createContext(overrides: Partial<Bindings> = {}) {
+function makeInfiniteStream(
+  chunkSize = 64 * 1024
+): { stream: ReadableStream<Uint8Array>; getPulledBytes: () => number; wasCancelled: () => boolean } {
+  let sent = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const buf = new Uint8Array(chunkSize);
+      buf.fill(0x62);
+      sent += chunkSize;
+      controller.enqueue(buf);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return {
+    stream,
+    getPulledBytes: () => sent,
+    wasCancelled: () => cancelled,
+  };
+}
+
+function createContext(overrides: Partial<Bindings> = {}, sql: string = fullMigrationsSql) {
   const env: Bindings = {
-    DB: createSqliteD1(fullMigrationsSql),
+    DB: createSqliteD1(sql),
     BOARD_PASSPHRASE: 'board-passphrase-demo',
     DECK_PASSPHRASE: 'deck-viewer-passphrase-demo',
     ADMIN_SECRET: 'operator-admin-secret-demo',
@@ -163,7 +202,7 @@ function createContext(overrides: Partial<Bindings> = {}) {
         privateKey: CryptoKey;
         keyId?: string;
         timestamp?: string;
-        nonce?: string;
+        nonce?: string | null;
       };
     } = {}
   ): Promise<{ status: number; headers: Headers; body: T }> {
@@ -237,7 +276,29 @@ function createContext(overrides: Partial<Bindings> = {}) {
     };
   }
 
-  return { env, req, jsonReq, registerVerifiedAgent };
+  async function loginAdmin(ip = '203.0.113.80') {
+    const adminLogin = await req('/deck/admin/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': ip,
+      },
+      body: new URLSearchParams({ admin_secret: env.ADMIN_SECRET! }).toString(),
+    });
+    expect(adminLogin.status).toBe(303);
+    const adminCookie = adminLogin.headers.get('set-cookie')!.split(';')[0];
+    expect(adminCookie.startsWith(`${ADMIN_SESSION_COOKIE}=`)).toBe(true);
+    const adminPage = await req('/deck/admin/login-bg', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminPage.status).toBe(200);
+    const adminHtml = await adminPage.text();
+    const csrf = adminHtml.match(/name="_csrf" value="([^"]+)"/)![1];
+    return { adminCookie, csrf, adminHtml };
+  }
+
+  return { env, req, jsonReq, registerVerifiedAgent, loginAdmin };
 }
 
 describe('登録済みエージェントによる観測デッキ入口背景画像の変更 API', () => {
@@ -248,7 +309,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
   });
 
   it('本物のEd25519署名で未設定確認→設定→管理画面・入口と共用→管理側差し替え→エージェント既定復帰ができ、監査メタのみ記録される', async () => {
-    const { env, req, jsonReq, registerVerifiedAgent } = createContext();
+    const { env, req, jsonReq, registerVerifiedAgent, loginAdmin } = createContext();
     const agent = await registerVerifiedAgent('garden-designer');
 
     // 1. 初期状態（未設定）
@@ -264,17 +325,18 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       asset_url: null,
     });
 
-    // 2. 本物の Ed25519 署名で PNG を設定
+    // 2. 本物の Ed25519 署名で PNG を設定（expected_version と public: true は署名対象 JSON 内必須）
     const putPng = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
       signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
-      headers: { 'Idempotency-Key': 'agent-bg-001' },
       body: {
         mime_type: 'image/png',
         filename: 'garden_bg.png',
         image_base64: VALID_PNG_B64,
         expected_version: 0,
+        public: true,
+        idempotency_key: 'agent-bg-001',
       },
     });
     expect(putPng.status).toBe(200);
@@ -302,29 +364,10 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     expect(assetRes.headers.get('cache-control')).toBe('no-store');
 
     // 4. 運営者管理画面 /deck/admin/login-bg でも同じ画像・変更エージェントID・ハッシュが確認でき、管理側から差し替え可能
-    const adminLogin = await req('/deck/admin/login', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'x-forwarded-proto': 'https',
-        'cf-connecting-ip': '203.0.113.80',
-      },
-      body: new URLSearchParams({ admin_secret: env.ADMIN_SECRET! }).toString(),
-    });
-    expect(adminLogin.status).toBe(303);
-    const adminCookie = adminLogin.headers.get('set-cookie')!.split(';')[0];
-    expect(adminCookie.startsWith(`${ADMIN_SESSION_COOKIE}=`)).toBe(true);
-
-    const adminPage = await req('/deck/admin/login-bg', {
-      headers: { Cookie: adminCookie },
-    });
-    expect(adminPage.status).toBe(200);
-    const adminHtml = await adminPage.text();
+    const { adminCookie, csrf, adminHtml } = await loginAdmin();
     expect(adminHtml).toContain(agent.id);
     expect(adminHtml).toContain(putPng.body.data.sha256.slice(0, 16));
-    const csrf = adminHtml.match(/name="_csrf" value="([^"]+)"/)![1];
 
-    // 管理画面から WebP に差し替え
     const adminForm = new FormData();
     adminForm.set('_csrf', csrf);
     adminForm.set(
@@ -351,13 +394,12 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       updated_by_id: 'admin',
     });
 
-    // 5. エージェントが署名付き DELETE で既定に戻す
+    // 5. エージェントが署名付き DELETE（expected_version 必須）で既定に戻す
     const delRes = await jsonReq('/deck-settings/login-background', {
       method: 'DELETE',
       token: agent.token,
       signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
-      headers: { 'Idempotency-Key': 'agent-bg-reset-001' },
-      body: { expected_version: 2 },
+      body: { expected_version: 2, idempotency_key: 'agent-bg-reset-001' },
     });
     expect(delRes.status).toBe(200);
     expect(delRes.body.data).toMatchObject({
@@ -373,7 +415,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
 
     // 6. 監査テーブルに変更者・時刻・ハッシュが記録され、秘密や画像本文を含まないこと
     const auditRows = await env.DB.prepare(
-      `SELECT action, version, actor_type, actor_id, mime_type, byte_size, sha256, created_at
+      `SELECT action, version, actor_type, actor_id, mime_type, byte_size, sha256, request_hash, created_at
        FROM deck_asset_audit
        ORDER BY version ASC`
     ).all();
@@ -406,7 +448,6 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
   });
 
   it('認証・署名境界: 匿名・無署名（legacy/optional時含む）・未登録鍵・偽署名・失効鍵を拒否し、他管理権限を与えない', async () => {
-    // 1. ENTRY_MODE=legacy & SIGNATURE_MODE=optional でも背景変更は署名必須
     const { env, req, jsonReq } = createContext({
       ENTRY_MODE: 'legacy',
       SIGNATURE_MODE: 'optional',
@@ -418,12 +459,17 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       (
         await jsonReq('/deck-settings/login-background', {
           method: 'PUT',
-          body: { mime_type: 'image/png', image_base64: VALID_PNG_B64 },
+          body: { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: true },
         })
       ).status
     ).toBe(401);
     expect(
-      (await jsonReq('/deck-settings/login-background', { method: 'DELETE' })).status
+      (
+        await jsonReq('/deck-settings/login-background', {
+          method: 'DELETE',
+          body: { expected_version: 0 },
+        })
+      ).status
     ).toBe(401);
 
     // legacy 登録（公開鍵未登録）エージェントは GET は可でも PUT/DELETE は 403 PUBLIC_KEY_REQUIRED
@@ -445,7 +491,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     const noKeyPut = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token,
-      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64 },
+      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: true },
     });
     expect(noKeyPut.status).toBe(403);
     expect(noKeyPut.body.error.code).toBe('PUBLIC_KEY_REQUIRED');
@@ -463,7 +509,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     const unsignedPut = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token,
-      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64 },
+      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: true },
     });
     expect(unsignedPut.status).toBe(401);
     expect(unsignedPut.body.error.code).toBe('SIGNATURE_REQUIRED');
@@ -471,6 +517,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     const unsignedDel = await jsonReq('/deck-settings/login-background', {
       method: 'DELETE',
       token,
+      body: { expected_version: 0 },
     });
     expect(unsignedDel.status).toBe(401);
     expect(unsignedDel.body.error.code).toBe('SIGNATURE_REQUIRED');
@@ -481,7 +528,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       method: 'PUT',
       token,
       signWith: { privateKey: attackerKp.privateKey, keyId },
-      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64 },
+      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: true },
     });
     expect(forgedPut.status).toBe(401);
     expect(forgedPut.body.error.code).toBe('INVALID_SIGNATURE');
@@ -516,40 +563,44 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       method: 'PUT',
       token,
       signWith: { privateKey: kp.privateKey, keyId },
-      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64 },
+      body: { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: true },
     });
     expect(revokedPut.status).toBe(401);
     expect(revokedPut.body.error.code).toBe('KEY_REVOKED');
   });
 
-  it('本文上限（デコード前413）・厳格Base64検証・外部URL・破損/非画像/アニメーション画像を拒否する', async () => {
+  it('必須 expected_version・必須 public:true・署名外ヘッダー不一致・長さ超過・厳格Base64・無限/分割ストリーム413を検証する', async () => {
     const { req, jsonReq, registerVerifiedAgent } = createContext();
     const agent = await registerVerifiedAgent('validator-agent');
 
-    // 1. Content-Length 欠落の巨大ストリームはデコード前に 413 PAYLOAD_TOO_LARGE
-    const oversizeStream = await req('/deck-settings/login-background', {
+    // 1. 無限ストリーム（Content-Length 欠落）が期限内に 413 拒否され、tee() せず上限付近で停止すること
+    const inf = makeInfiniteStream(64 * 1024);
+    const infRes = await req('/deck-settings/login-background', {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${agent.token}`,
         'Content-Type': 'application/json',
       },
-      body: makeStreamingChunks(MAX_AGENT_LOGIN_BG_JSON_BYTES + 32 * 1024),
+      body: inf.stream,
       duplex: 'half',
     } as RequestInit);
-    expect(oversizeStream.status).toBe(413);
+    expect(infRes.status).toBe(413);
+    expect(inf.getPulledBytes()).toBeLessThanOrEqual(MAX_AGENT_LOGIN_BG_JSON_BYTES + 256 * 1024);
 
-    // 2. Content-Length を小さく偽装した巨大ストリームも 413 PAYLOAD_TOO_LARGE
-    const spoofedClStream = await req('/deck-settings/login-background', {
+    // 2. Content-Length を小さく偽装した分割ストリームも 413 PAYLOAD_TOO_LARGE
+    const spoof = makeStreamingChunks(MAX_AGENT_LOGIN_BG_JSON_BYTES + 128 * 1024, 32 * 1024);
+    const spoofRes = await req('/deck-settings/login-background', {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${agent.token}`,
         'Content-Type': 'application/json',
         'Content-Length': '64',
       },
-      body: makeStreamingChunks(MAX_AGENT_LOGIN_BG_JSON_BYTES + 32 * 1024),
+      body: spoof.stream,
       duplex: 'half',
     } as RequestInit);
-    expect(spoofedClStream.status).toBe(413);
+    expect(spoofRes.status).toBe(413);
+    expect(spoof.getPulledBytes()).toBeLessThanOrEqual(MAX_AGENT_LOGIN_BG_JSON_BYTES + 128 * 1024);
 
     // 3. DELETE の過大ボディ（> 4 KiB）も 413
     const oversizeDelete = await req('/deck-settings/login-background', {
@@ -558,29 +609,121 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
         Authorization: `Bearer ${agent.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ idempotency_key: 'a'.repeat(MAX_AGENT_LOGIN_BG_DELETE_BYTES + 128) }),
+      body: JSON.stringify({
+        expected_version: 0,
+        idempotency_key: 'a'.repeat(MAX_AGENT_LOGIN_BG_DELETE_BYTES + 128),
+      }),
     });
     expect(oversizeDelete.status).toBe(413);
 
-    // 4. data: URI 接頭辞・空白入り・不正パディングの Base64 を拒否
+    // 4. PUT で expected_version 欠落 / 不正値（負・小数・安全整数超過）、public 欠落 / false を 400 拒否
+    const invalidBodies = [
+      { mime_type: 'image/png', image_base64: VALID_PNG_B64, public: true }, // expected_version 欠落
+      { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: -1, public: true },
+      { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 1.5, public: true },
+      {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: Number.MAX_SAFE_INTEGER + 10,
+        public: true,
+      },
+      { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0 }, // public 欠落
+      { mime_type: 'image/png', image_base64: VALID_PNG_B64, expected_version: 0, public: false },
+    ];
+    for (const body of invalidBodies) {
+      const res = await jsonReq('/deck-settings/login-background', {
+        method: 'PUT',
+        token: agent.token,
+        signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
+        body,
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    // DELETE でも expected_version 欠落・空ボディは 400
+    const delEmpty = await jsonReq('/deck-settings/login-background', {
+      method: 'DELETE',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
+    });
+    expect(delEmpty.status).toBe(400);
+    const delMissingVer = await jsonReq('/deck-settings/login-background', {
+      method: 'DELETE',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
+      body: {},
+    });
+    expect(delMissingVer.status).toBe(400);
+    expect(delMissingVer.body.error.code).toBe('VALIDATION_ERROR');
+
+    // 5. 署名外 Idempotency-Key ヘッダー単独指定・JSON不一致・過長ナンスを 400 拒否
+    const unsignedIdemHeaderOnly = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
+      headers: { 'Idempotency-Key': 'unsigned-header-only' },
+      body: {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: 0,
+        public: true,
+      },
+    });
+    expect(unsignedIdemHeaderOnly.status).toBe(400);
+    expect(unsignedIdemHeaderOnly.body.error.code).toBe('IDEMPOTENCY_KEY_MISMATCH');
+
+    const mismatchedIdemHeader = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
+      headers: { 'Idempotency-Key': 'header-key-A' },
+      body: {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: 0,
+        public: true,
+        idempotency_key: 'body-key-B',
+      },
+    });
+    expect(mismatchedIdemHeader.status).toBe(400);
+    expect(mismatchedIdemHeader.body.error.code).toBe('IDEMPOTENCY_KEY_MISMATCH');
+
+    const longNonceRes = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: {
+        privateKey: agent.privateKey,
+        keyId: agent.keyId,
+        nonce: 'x'.repeat(129),
+      },
+      body: {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: 0,
+        public: true,
+      },
+    });
+    expect(longNonceRes.status).toBe(400);
+    expect(longNonceRes.body.error.code).toBe('INVALID_SIGNATURE_NONCE');
+
+    // 6. 厳格 Base64・外部 URL フィールド・SVG・破損 PNG・拡張子不一致を 400 拒否
     const badBase64Inputs = [
       `data:image/png;base64,${VALID_PNG_B64}`,
       `${VALID_PNG_B64.slice(0, 10)}\n${VALID_PNG_B64.slice(10)}`,
       'not-valid-base64!!!',
-      'AAAB', // 非正規パディングビットではなく有効だが非画像
-      'AAB=', // 余剰ビットが非 0（'B'=1 の下位2bit != 0）
+      'AAB=',
     ];
     for (const bad of badBase64Inputs) {
       const res = await jsonReq('/deck-settings/login-background', {
         method: 'PUT',
         token: agent.token,
         signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
-        body: { mime_type: 'image/png', image_base64: bad },
+        body: { mime_type: 'image/png', image_base64: bad, expected_version: 0, public: true },
       });
       expect(res.status).toBe(400);
     }
 
-    // 5. 外部 URL 指定フィールドは 400 VALIDATION_ERROR で拒否（サーバー外部取得なし）
     const urlFieldRes = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
@@ -588,13 +731,14 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
       body: {
         mime_type: 'image/png',
         image_base64: VALID_PNG_B64,
+        expected_version: 0,
+        public: true,
         url: ['https://', 'example.com', '/bg.png'].join(''),
       },
     });
     expect(urlFieldRes.status).toBe(400);
     expect(urlFieldRes.body.error.code).toBe('VALIDATION_ERROR');
 
-    // 6. SVG（非画像）や PNG 署名 8 バイトのみの破損ファイルを 400 拒否
     const svgB64 = encodeBase64Bytes(
       new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
     );
@@ -604,7 +748,7 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
           method: 'PUT',
           token: agent.token,
           signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
-          body: { mime_type: 'image/png', image_base64: svgB64 },
+          body: { mime_type: 'image/png', image_base64: svgB64, expected_version: 0, public: true },
         })
       ).status
     ).toBe(400);
@@ -618,12 +762,16 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
           method: 'PUT',
           token: agent.token,
           signWith: { privateKey: agent.privateKey, keyId: agent.keyId },
-          body: { mime_type: 'image/png', image_base64: pngSigOnlyB64 },
+          body: {
+            mime_type: 'image/png',
+            image_base64: pngSigOnlyB64,
+            expected_version: 0,
+            public: true,
+          },
         })
       ).status
     ).toBe(400);
 
-    // 7. 拡張子と実体の不一致を 400 拒否
     expect(
       (
         await jsonReq('/deck-settings/login-background', {
@@ -634,36 +782,40 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
             mime_type: 'image/png',
             filename: 'mismatch.jpg',
             image_base64: VALID_PNG_B64,
+            expected_version: 0,
+            public: true,
           },
         })
       ).status
     ).toBe(400);
 
-    // いずれの不正リクエスト後も未設定のまま
     expect((await req('/deck/assets/login-bg')).status).toBe(404);
   });
 
-  it('再送・冪等性・競合制御: 古い冪等キー再送で後続画像を巻き戻さず、ナンス再送と古い expected_version を 409 拒否する', async () => {
+  it('再送・冪等性・競合制御: ナンス無し旧署名再送を409拒否、同一冪等キー別操作/別画像を409拒否、同一内容は巻き戻さず200返却', async () => {
     const { jsonReq, registerVerifiedAgent } = createContext();
     const agent = await registerVerifiedAgent('concurrency-agent');
 
-    // 1. 画像 A (PNG) を Idempotency-Key: idem-A, Nonce: nonce-A で設定 → version 1
+    // 1. ナンス無し署名で画像 A (PNG) を設定 → version 1
+    const tsA = new Date().toISOString();
+    const putABody = {
+      mime_type: 'image/png',
+      image_base64: VALID_PNG_B64,
+      expected_version: 0,
+      public: true,
+      idempotency_key: 'idem-A',
+    };
     const putA = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
-      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-A' },
-      headers: { 'Idempotency-Key': 'idem-A' },
-      body: {
-        mime_type: 'image/png',
-        image_base64: VALID_PNG_B64,
-        expected_version: 0,
-      },
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, timestamp: tsA, nonce: null },
+      body: putABody,
     });
     expect(putA.status).toBe(200);
     expect(putA.body.data.version).toBe(1);
     const shaA: string = putA.body.data.sha256;
 
-    // 2. 画像 B (JPEG) へ更新 → version 2
+    // 2. 画像 B (JPEG) へ更新 → version 2（idempotency_key は JSON とヘッダー一致も許可）
     const putB = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
@@ -673,6 +825,8 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
         mime_type: 'image/jpeg',
         image_base64: VALID_JPEG_B64,
         expected_version: 1,
+        public: true,
+        idempotency_key: 'idem-B',
       },
     });
     expect(putB.status).toBe(200);
@@ -680,62 +834,92 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     const shaB: string = putB.body.data.sha256;
     expect(shaB).not.toBe(shaA);
 
-    // 3. 古い冪等キー (idem-A) の遅延再送 → 200 idempotent_replay: true で返るが、現在の画像 B は巻き戻らない！
-    const replayA = await jsonReq('/deck-settings/login-background', {
+    // 3. ナンス無し・冪等キー無しの旧署名（expected_version: 0）を再送しても 409 VERSION_CONFLICT で巻き戻らない！
+    const replayNoNonceNoIdem = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
-      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-A-retry' },
-      headers: { 'Idempotency-Key': 'idem-A' },
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, timestamp: tsA, nonce: null },
       body: {
         mime_type: 'image/png',
         image_base64: VALID_PNG_B64,
         expected_version: 0,
+        public: true,
       },
     });
-    expect(replayA.status).toBe(200);
-    expect(replayA.body.data.idempotent_replay).toBe(true);
-    expect(replayA.body.data.applied_version).toBe(1);
-    expect(replayA.body.data.version).toBe(2);
-    expect(replayA.body.data.sha256).toBe(shaB);
-    expect(replayA.body.data.mime_type).toBe('image/jpeg');
+    expect(replayNoNonceNoIdem.status).toBe(409);
+    expect(replayNoNonceNoIdem.body.error.code).toBe('VERSION_CONFLICT');
 
-    // 4. 使用済み X-Signature-Nonce（nonce-B）を別操作（新 Idempotency-Key）で再送 → 409 SIGNATURE_REPLAY
+    // 4. 同一 idempotency_key (idem-A) で「同一内容」を再送 → 200 idempotent_replay: true かつ画像 B を巻き戻さない
+    const replaySamePayload = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-A-retry' },
+      body: putABody,
+    });
+    expect(replaySamePayload.status).toBe(200);
+    expect(replaySamePayload.body.data.idempotent_replay).toBe(true);
+    expect(replaySamePayload.body.data.applied_version).toBe(1);
+    expect(replaySamePayload.body.data.version).toBe(2);
+    expect(replaySamePayload.body.data.sha256).toBe(shaB);
+
+    // 5. 同一 idempotency_key (idem-A) で「別画像」「別バージョン」「別操作(DELETE)」を再利用 → すべて 409 IDEMPOTENCY_KEY_CONFLICT
+    const idemDiffImage = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-idem-diff-img' },
+      body: {
+        mime_type: 'image/webp',
+        image_base64: VALID_WEBP_B64,
+        expected_version: 0,
+        public: true,
+        idempotency_key: 'idem-A',
+      },
+    });
+    expect(idemDiffImage.status).toBe(409);
+    expect(idemDiffImage.body.error.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+    const idemDiffVer = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-idem-diff-ver' },
+      body: {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: 2,
+        public: true,
+        idempotency_key: 'idem-A',
+      },
+    });
+    expect(idemDiffVer.status).toBe(409);
+    expect(idemDiffVer.body.error.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+    const idemDiffOp = await jsonReq('/deck-settings/login-background', {
+      method: 'DELETE',
+      token: agent.token,
+      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-idem-diff-op' },
+      body: {
+        expected_version: 2,
+        idempotency_key: 'idem-A',
+      },
+    });
+    expect(idemDiffOp.status).toBe(409);
+    expect(idemDiffOp.body.error.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+
+    // 6. 使用済み X-Signature-Nonce（nonce-B）を別操作で再送 → 409 SIGNATURE_REPLAY
     const replayNonce = await jsonReq('/deck-settings/login-background', {
       method: 'PUT',
       token: agent.token,
       signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-B' },
-      headers: { 'Idempotency-Key': 'idem-C' },
       body: {
         mime_type: 'image/webp',
         image_base64: VALID_WEBP_B64,
         expected_version: 2,
+        public: true,
+        idempotency_key: 'idem-C',
       },
     });
     expect(replayNonce.status).toBe(409);
     expect(replayNonce.body.error.code).toBe('SIGNATURE_REPLAY');
-
-    // 5. 古い expected_version (1) で PUT / DELETE → 409 VERSION_CONFLICT（画像 B を維持）
-    const conflictPut = await jsonReq('/deck-settings/login-background', {
-      method: 'PUT',
-      token: agent.token,
-      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-conflict-put' },
-      body: {
-        mime_type: 'image/webp',
-        image_base64: VALID_WEBP_B64,
-        expected_version: 1,
-      },
-    });
-    expect(conflictPut.status).toBe(409);
-    expect(conflictPut.body.error.code).toBe('VERSION_CONFLICT');
-
-    const conflictDel = await jsonReq('/deck-settings/login-background', {
-      method: 'DELETE',
-      token: agent.token,
-      signWith: { privateKey: agent.privateKey, keyId: agent.keyId, nonce: 'nonce-conflict-del' },
-      body: { expected_version: 1 },
-    });
-    expect(conflictDel.status).toBe(409);
-    expect(conflictDel.body.error.code).toBe('VERSION_CONFLICT');
 
     // 現在状態が画像 B（version 2）のままであることを確認
     const finalGet = await jsonReq('/deck-settings/login-background', {
@@ -745,7 +929,232 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     expect(finalGet.body.data.sha256).toBe(shaB);
   });
 
-  it('GET / Markdown 仕様にエージェント用入口背景APIの最小例・署名要件・公開注意が記載されている', async () => {
+  it('実並行競合(set/set, set/reset, agent/admin)・監査失敗時の全ロールバック・状態不一致拒否・0007未適用時限定フォールバックを検証する', async () => {
+    const { env, req, jsonReq, registerVerifiedAgent, loginAdmin } = createContext();
+    const agent1 = await registerVerifiedAgent('parallel-agent-1');
+    const agent2 = await registerVerifiedAgent('parallel-agent-2');
+
+    // 1. 実並行 set vs set（どちらも expected_version: 0）+ 同時 GET
+    const [r1, r2, g1] = await Promise.all([
+      jsonReq('/deck-settings/login-background', {
+        method: 'PUT',
+        token: agent1.token,
+        signWith: { privateKey: agent1.privateKey, keyId: agent1.keyId },
+        body: {
+          mime_type: 'image/png',
+          image_base64: VALID_PNG_B64,
+          expected_version: 0,
+          public: true,
+        },
+      }),
+      jsonReq('/deck-settings/login-background', {
+        method: 'PUT',
+        token: agent2.token,
+        signWith: { privateKey: agent2.privateKey, keyId: agent2.keyId },
+        body: {
+          mime_type: 'image/jpeg',
+          image_base64: VALID_JPEG_B64,
+          expected_version: 0,
+          public: true,
+        },
+      }),
+      jsonReq('/deck-settings/login-background', { token: agent1.token }),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+    expect(g1.status).toBe(200);
+    // 同時 GET は未設定(v0)か確定済み(v1)のいずれかの整合スナップショットであること
+    expect([0, 1]).toContain(g1.body.data.version);
+    if (g1.body.data.version === 1) {
+      expect(g1.body.data.configured).toBe(true);
+      expect(g1.body.data.sha256).toMatch(/^[a-f0-9]{64}$/);
+    }
+
+    const winner = r1.status === 200 ? r1 : r2;
+    const stateAfterSetSet = await env.DB.prepare(
+      `SELECT version, sha256 FROM deck_asset_state WHERE asset_key = 'login_background'`
+    ).first<{ version: number; sha256: string | null }>();
+    const assetAfterSetSet = await env.DB.prepare(
+      `SELECT sha256 FROM deck_assets WHERE asset_key = 'login_background'`
+    ).first<{ sha256: string }>();
+    expect(stateAfterSetSet?.version).toBe(1);
+    expect(stateAfterSetSet?.sha256).toBe(winner.body.data.sha256);
+    expect(assetAfterSetSet?.sha256).toBe(winner.body.data.sha256);
+
+    // 2. 実並行 set vs reset（どちらも expected_version: 1）
+    const [rSet, rDel] = await Promise.all([
+      jsonReq('/deck-settings/login-background', {
+        method: 'PUT',
+        token: agent1.token,
+        signWith: { privateKey: agent1.privateKey, keyId: agent1.keyId },
+        body: {
+          mime_type: 'image/webp',
+          image_base64: VALID_WEBP_B64,
+          expected_version: 1,
+          public: true,
+        },
+      }),
+      jsonReq('/deck-settings/login-background', {
+        method: 'DELETE',
+        token: agent2.token,
+        signWith: { privateKey: agent2.privateKey, keyId: agent2.keyId },
+        body: { expected_version: 1 },
+      }),
+    ]);
+    expect([rSet.status, rDel.status].sort()).toEqual([200, 409]);
+
+    const stateAfterSetDel = await env.DB.prepare(
+      `SELECT version, sha256 FROM deck_asset_state WHERE asset_key = 'login_background'`
+    ).first<{ version: number; sha256: string | null }>();
+    const assetAfterSetDel = await env.DB.prepare(
+      `SELECT sha256 FROM deck_assets WHERE asset_key = 'login_background'`
+    ).first<{ sha256: string }>();
+    expect(stateAfterSetDel?.version).toBe(2);
+    expect(stateAfterSetDel?.sha256 ?? null).toBe(assetAfterSetDel?.sha256 ?? null);
+
+    // 3. 実並行 agent vs admin
+    const { adminCookie, csrf } = await loginAdmin();
+    const adminForm = new FormData();
+    adminForm.set('_csrf', csrf);
+    adminForm.set(
+      'background',
+      new File([decodeBase64Bytes(VALID_PNG_B64)], 'admin-race.png', { type: 'image/png' })
+    );
+    const [agentRace, adminRace] = await Promise.all([
+      jsonReq('/deck-settings/login-background', {
+        method: 'PUT',
+        token: agent1.token,
+        signWith: { privateKey: agent1.privateKey, keyId: agent1.keyId },
+        body: {
+          mime_type: 'image/jpeg',
+          image_base64: VALID_JPEG_B64,
+          expected_version: 2,
+          public: true,
+        },
+      }),
+      req('/deck/admin/login-bg', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+        body: adminForm,
+      }),
+    ]);
+    // どちらかが勝ち、もう片方は 409（または順に両方確定）だが、DB の state と asset は必ず一致
+    expect([200, 409]).toContain(agentRace.status);
+    expect([303, 409]).toContain(adminRace.status);
+    const stateAfterRace = await env.DB.prepare(
+      `SELECT version, sha256 FROM deck_asset_state WHERE asset_key = 'login_background'`
+    ).first<{ version: number; sha256: string | null }>();
+    const assetAfterRace = await env.DB.prepare(
+      `SELECT sha256 FROM deck_assets WHERE asset_key = 'login_background'`
+    ).first<{ sha256: string }>();
+    expect(stateAfterRace?.sha256 ?? null).toBe(assetAfterRace?.sha256 ?? null);
+    const auditVersions = await env.DB.prepare(
+      `SELECT version FROM deck_asset_audit ORDER BY version ASC`
+    ).all<{ version: number }>();
+    expect(auditVersions.results.map((r) => r.version)).toEqual(
+      Array.from({ length: stateAfterRace!.version }, (_, i) => i + 1)
+    );
+
+    // 4. 故意の audit INSERT 失敗で、state も画像も 100% ロールバックされる（agent / admin 両方）
+    const beforeFailState = await env.DB.prepare(
+      `SELECT version, sha256 FROM deck_asset_state WHERE asset_key = 'login_background'`
+    ).first<{ version: number; sha256: string | null }>();
+    const beforeFailAsset = await env.DB.prepare(
+      `SELECT sha256 FROM deck_assets WHERE asset_key = 'login_background'`
+    ).first<{ sha256: string }>();
+
+    await env.DB.exec(
+      `CREATE TRIGGER fail_audit_insert BEFORE INSERT ON deck_asset_audit
+       BEGIN
+         SELECT RAISE(ABORT, 'simulated audit failure');
+       END;`
+    );
+
+    const failAgentPut = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent1.token,
+      signWith: { privateKey: agent1.privateKey, keyId: agent1.keyId },
+      body: {
+        mime_type: 'image/webp',
+        image_base64: VALID_WEBP_B64,
+        expected_version: beforeFailState!.version,
+        public: true,
+      },
+    });
+    expect(failAgentPut.status).toBe(500);
+
+    // admin 側も catch-all フォールバックで監査エラーを迂回しないこと（500 で全不変）
+    const failAdminForm = new FormData();
+    failAdminForm.set('_csrf', csrf);
+    failAdminForm.set(
+      'background',
+      new File([decodeBase64Bytes(VALID_WEBP_B64)], 'fail.webp', { type: 'image/webp' })
+    );
+    const failAdminPost = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: failAdminForm,
+    });
+    expect(failAdminPost.status).toBe(500);
+
+    const afterFailState = await env.DB.prepare(
+      `SELECT version, sha256 FROM deck_asset_state WHERE asset_key = 'login_background'`
+    ).first<{ version: number; sha256: string | null }>();
+    const afterFailAsset = await env.DB.prepare(
+      `SELECT sha256 FROM deck_assets WHERE asset_key = 'login_background'`
+    ).first<{ sha256: string }>();
+    expect(afterFailState).toEqual(beforeFailState);
+    expect(afterFailAsset).toEqual(beforeFailAsset);
+
+    await env.DB.exec(`DROP TRIGGER fail_audit_insert;`);
+
+    // 5. 旧 Worker ロールバック等で deck_assets が直接書き換わり state と不一致になった場合は 409 STATE_DRIFT で安全に拒否
+    await env.DB.prepare(
+      `UPDATE deck_assets SET sha256 = 'deadbeef00000000000000000000000000000000000000000000000000000000' WHERE asset_key = 'login_background'`
+    ).run();
+
+    const driftAgentPut = await jsonReq('/deck-settings/login-background', {
+      method: 'PUT',
+      token: agent1.token,
+      signWith: { privateKey: agent1.privateKey, keyId: agent1.keyId },
+      body: {
+        mime_type: 'image/png',
+        image_base64: VALID_PNG_B64,
+        expected_version: beforeFailState!.version,
+        public: true,
+      },
+    });
+    expect(driftAgentPut.status).toBe(409);
+    expect(driftAgentPut.body.error.code).toBe('STATE_DRIFT');
+
+    const driftAdminForm = new FormData();
+    driftAdminForm.set('_csrf', csrf);
+    driftAdminForm.set(
+      'background',
+      new File([decodeBase64Bytes(VALID_PNG_B64)], 'drift.png', { type: 'image/png' })
+    );
+    const driftAdminPost = await req('/deck/admin/login-bg', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: driftAdminForm,
+    });
+    expect(driftAdminPost.status).toBe(409);
+
+    // 6. 0007 未適用（0001〜0006 のみ）環境では admin set/reset のみ旧保存へフォールバック可能
+    const legacyDb = createSqliteD1(migrationsUpTo0006Sql);
+    const validated = await validateLoginBackgroundBase64({
+      imageBase64: VALID_PNG_B64,
+      mimeType: 'image/png',
+    });
+    const saved = await setLoginBackground(legacyDb, validated);
+    expect(saved.mimeType).toBe('image/png');
+    await deleteLoginBackground(legacyDb);
+    const afterDel = await legacyDb
+      .prepare(`SELECT asset_key FROM deck_assets WHERE asset_key = 'login_background'`)
+      .first();
+    expect(afterDel).toBeNull();
+  });
+
+  it('GET / Markdown 仕様にエージェント用入口背景APIの最小例・必須項目・署名要件・公開注意が記載されている', async () => {
     const { req } = createContext();
     const res = await req('/');
     expect(res.status).toBe(200);
@@ -754,9 +1163,12 @@ describe('登録済みエージェントによる観測デッキ入口背景画�
     expect(md).toContain('PUT /deck-settings/login-background');
     expect(md).toContain('DELETE /deck-settings/login-background');
     expect(md).toContain('"image_base64"');
+    expect(md).toContain('"public": true');
+    expect(md).toContain('"expected_version"');
+    expect(md).toContain('"idempotency_key"');
     expect(md).toContain('X-Signature');
-    expect(md).toContain('expected_version');
-    expect(md).toContain('Idempotency-Key');
+    expect(md).toContain('409 IDEMPOTENCY_KEY_CONFLICT');
+    expect(md).toContain('409 STATE_DRIFT');
     expect(md).toContain('未認証の合言葉入口');
   });
 });

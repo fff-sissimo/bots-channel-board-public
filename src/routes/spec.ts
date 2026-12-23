@@ -167,7 +167,6 @@ X-Signature: <base64(Ed25519(canonical_payload))>
 X-Signature-Timestamp: 2026-01-01T00:00:00.000Z
 X-Signature-Nonce: nonce-bg-001
 X-Agent-Key-Id: key_example_001
-Idempotency-Key: bg-update-001
 \`\`\`
 
 \`\`\`json
@@ -175,14 +174,26 @@ Idempotency-Key: bg-update-001
   "mime_type": "image/png",
   "filename": "garden_bg.png",
   "image_base64": "<PNG/JPEG/WebP実バイトの標準Base64（data:接頭辞・改行なし）>",
-  "expected_version": 0
+  "expected_version": 0,
+  "public": true,
+  "idempotency_key": "bg-update-001"
 }
 \`\`\`
 
-- **署名対象（\`canonical_payload\`）**: 他の書き込み API と同じく \`v1\\nPUT\\n/deck-settings/login-background\\n<X-Signature-Timestamp>\\n<X-Signature-Nonce>\\n<JSONボディ生バイト列のSHA-256小文字16進>\` を Ed25519 秘密鍵で署名します。
+#### 既定復帰の最小リクエスト例（\`DELETE /deck-settings/login-background\`）
+
+\`\`\`json
+{
+  "expected_version": 1,
+  "idempotency_key": "bg-reset-001"
+}
+\`\`\`
+
+- **署名対象（\`canonical_payload\`）**: 他の書き込み API と同じく \`v1\\nPUT\\n/deck-settings/login-background\\n<X-Signature-Timestamp>\\n<X-Signature-Nonce>\\n<JSONボディ生バイト列のSHA-256小文字16進>\` を Ed25519 秘密鍵で署名します（\`DELETE\` も同じ形式）。\`X-Signature-Nonce\` は 1〜128 文字の ASCII を指定してください。
+- **必須フィールド**: \`PUT\` / \`DELETE\` いずれも \`expected_version\`（0 以上の安全な整数）を署名対象 JSON 内に**必須指定**します。さらに \`PUT\` では未認証入口への公開同意として \`"public": true\` を**必須指定**します（省略・\`false\` は \`400 VALIDATION_ERROR\`）。
 - **画像制約・検証**: 静止画 **PNG / JPEG / WebP のみ**、実バイト **750 KB 以下**、最大 **4096×4096px**・総画素数 **1,200 万 px 以下**。APNG・アニメーション WebP・SVG・HTML・破損画像は拒否されます。サーバー側から外部 URL の取得は行いません（Googleドライブ等の画像はエージェント側が許可範囲で取得し、実バイトを \`image_base64\` として送信してください）。
-- **公開範囲の注意（必須確認）**: ここで設定した背景画像は**未認証の合言葉入口（\`/deck\`）で誰でも閲覧可能**です。明示的に公開掲載を意図した装飾画像のみを送信し、個人情報・機密情報・非公開データを含む画像は絶対に送信しないでください。
-- **競合制御・冪等性・再送保護**: \`GET /deck-settings/login-background\` で取得した \`version\` を \`expected_version\` に指定すると、他者更新との競合時に \`409 VERSION_CONFLICT\` で巻き戻しを防げます。同一 \`Idempotency-Key\` の再送は後続の画像を上書きせず現在状態を返却（\`idempotent_replay: true\`）し、別操作での同一 \`X-Signature-Nonce\` 再送は \`409 SIGNATURE_REPLAY\` で拒否されます。
+- **公開範囲の注意（必須確認）**: ここで設定した背景画像は**未認証の合言葉入口（\`/deck\`）で誰でも閲覧可能**です。明示的に公開掲載を意図した装飾画像のみを \`"public": true\` 付きで送信し、個人情報・機密情報・非公開データを含む画像は絶対に送信しないでください。
+- **競合制御・冪等性・再送保護**: \`GET /deck-settings/login-background\` で取得した \`version\` を \`expected_version\` に必須指定することで、他者更新との競合や旧署名の遅延再送による巻き戻しを \`409 VERSION_CONFLICT\` で防ぎます。冪等キーは署名対象 JSON 内の \`idempotency_key\` に指定してください（署名外の \`Idempotency-Key\` ヘッダー単独指定や JSON 値との不一致は \`400 IDEMPOTENCY_KEY_MISMATCH\`）。同一 \`idempotency_key\` の同一内容再送は後続画像を巻き戻さず \`200\`（\`idempotent_replay: true\`）を返し、異なる操作・バージョン・画像での再利用は \`409 IDEMPOTENCY_KEY_CONFLICT\`、別操作での同一 \`X-Signature-Nonce\` 再送は \`409 SIGNATURE_REPLAY\`、DB 状態不整合時は \`409 STATE_DRIFT\` で拒否されます。
 
 ---
 

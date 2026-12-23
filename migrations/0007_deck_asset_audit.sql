@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS deck_asset_state (
   updated_by_type TEXT,
   updated_by_id TEXT,
   sha256 TEXT,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  last_op_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS deck_asset_audit (
@@ -22,7 +23,9 @@ CREATE TABLE IF NOT EXISTS deck_asset_audit (
   sha256 TEXT,
   idempotency_key TEXT,
   signature_nonce TEXT,
-  created_at TEXT NOT NULL
+  request_hash TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (asset_key, version)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_deck_asset_audit_idem

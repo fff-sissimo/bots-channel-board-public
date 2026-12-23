@@ -19,6 +19,8 @@ import {
   buildLoginBgUrl,
   deleteLoginBackground,
   getLoginBackgroundMeta,
+  LoginBgConflictError,
+  LoginBgStateDriftError,
   LoginBgValidationError,
   MAX_LOGIN_BG_BYTES,
   MAX_LOGIN_BG_DIMENSION,
@@ -72,7 +74,7 @@ async function readBoundedBodyBytes(
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         throw new BodyTooLargeError(maxBytes);
       }
       chunks.push(value);
@@ -690,11 +692,15 @@ const handleLoginBgPost = async (c: Context<AppEnv>) => {
     await setLoginBackground(c.env.DB, validated);
   } catch (err) {
     const meta = await getLoginBackgroundMeta(c.env.DB);
-    const message =
-      err instanceof LoginBgValidationError
-        ? err.message
-        : '背景画像の保存に失敗しました（DBマイグレーション適用状況を確認してください）。';
-    const statusCode = err instanceof LoginBgValidationError ? 400 : 500;
+    let message = '背景画像の保存に失敗しました（DBマイグレーション適用状況を確認してください）。';
+    let statusCode: 400 | 409 | 500 = 500;
+    if (err instanceof LoginBgValidationError) {
+      message = err.message;
+      statusCode = 400;
+    } else if (err instanceof LoginBgConflictError || err instanceof LoginBgStateDriftError) {
+      message = err.message;
+      statusCode = 409;
+    }
     return c.html(
       <AdminLoginBgPage
         csrf={session.csrf}
@@ -733,7 +739,25 @@ const handleLoginBgResetPost = async (c: Context<AppEnv>) => {
     return c.text('Forbidden', 403);
   }
 
-  await deleteLoginBackground(c.env.DB);
+  try {
+    await deleteLoginBackground(c.env.DB);
+  } catch (err) {
+    const meta = await getLoginBackgroundMeta(c.env.DB);
+    const isConflict =
+      err instanceof LoginBgConflictError || err instanceof LoginBgStateDriftError;
+    const message = isConflict
+      ? err.message
+      : '背景画像の既定復帰に失敗しました（DBマイグレーション適用状況を確認してください）。';
+    return c.html(
+      <AdminLoginBgPage
+        csrf={session.csrf}
+        meta={meta}
+        bgUrl={buildLoginBgUrl(meta)}
+        error={message}
+      />,
+      isConflict ? 409 : 500
+    );
+  }
   return c.redirect('/deck/admin/login-bg?status=reset', 303);
 };
 
