@@ -62,6 +62,84 @@ function patchPngDimensions(
   return copy;
 }
 
+function insertPngChunkBeforeIend(
+  sourcePng: Uint8Array,
+  chunkType: string,
+  payload: Uint8Array
+): Uint8Array {
+  // IEND chunk is always the final 12 bytes
+  const head = sourcePng.slice(0, sourcePng.byteLength - 12);
+  const iend = sourcePng.slice(sourcePng.byteLength - 12);
+  const chunk = new Uint8Array(12 + payload.byteLength);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, payload.byteLength, false);
+  for (let i = 0; i < 4; i++) chunk[4 + i] = chunkType.charCodeAt(i);
+  chunk.set(payload, 8);
+  const out = new Uint8Array(head.byteLength + chunk.byteLength + iend.byteLength);
+  out.set(head, 0);
+  out.set(chunk, head.byteLength);
+  out.set(iend, head.byteLength + chunk.byteLength);
+  return out;
+}
+
+function buildWebpFromChunks(
+  chunks: Array<{ fourcc: string; payload: Uint8Array }>
+): Uint8Array {
+  let bodyLen = 4; // 'WEBP'
+  for (const c of chunks) {
+    bodyLen += 8 + c.payload.byteLength + (c.payload.byteLength & 1);
+  }
+  const out = new Uint8Array(8 + bodyLen);
+  const view = new DataView(out.buffer);
+  out.set([0x52, 0x49, 0x46, 0x46], 0); // 'RIFF'
+  view.setUint32(4, bodyLen, true);
+  out.set([0x57, 0x45, 0x42, 0x50], 8); // 'WEBP'
+  let offset = 12;
+  for (const c of chunks) {
+    for (let i = 0; i < 4; i++) out[offset + i] = c.fourcc.charCodeAt(i);
+    view.setUint32(offset + 4, c.payload.byteLength, true);
+    out.set(c.payload, offset + 8);
+    offset += 8 + c.payload.byteLength + (c.payload.byteLength & 1);
+  }
+  return out;
+}
+
+function makeVp8xPayload(width: number, height: number, flags = 0): Uint8Array {
+  const buf = new Uint8Array(10);
+  buf[0] = flags;
+  const w = width - 1;
+  const h = height - 1;
+  buf[4] = w & 0xff;
+  buf[5] = (w >> 8) & 0xff;
+  buf[6] = (w >> 16) & 0xff;
+  buf[7] = h & 0xff;
+  buf[8] = (h >> 8) & 0xff;
+  buf[9] = (h >> 16) & 0xff;
+  return buf;
+}
+
+function makeVp8Payload(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(12);
+  buf[0] = 0x10; // keyframe (bit 0 == 0)
+  buf[3] = 0x9d;
+  buf[4] = 0x01;
+  buf[5] = 0x2a;
+  buf[6] = width & 0xff;
+  buf[7] = (width >> 8) & 0x3f;
+  buf[8] = height & 0xff;
+  buf[9] = (height >> 8) & 0x3f;
+  return buf;
+}
+
+function makeVp8lPayload(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(10);
+  buf[0] = 0x2f;
+  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+  const view = new DataView(buf.buffer);
+  view.setUint32(1, bits, true);
+  return buf;
+}
+
 function makeStreamingChunks(totalBytes: number, chunkSize = 64 * 1024): ReadableStream<Uint8Array> {
   let sent = 0;
   return new ReadableStream<Uint8Array>({
@@ -424,6 +502,95 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     const truncatedWebp = VALID_WEBP_BYTES.slice(0, VALID_WEBP_BYTES.length - 4);
     expect(
       (await uploadFile(new File([truncatedWebp], 'broken.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+
+    // 7a. WebP VP8X と実ビットストリーム寸法の不一致（VP8X 2x2 / VP8 5000x2 および 4x4）拒否
+    const webpVp8xMismatchBomb = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'VP8 ', payload: makeVp8Payload(5000, 2) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpVp8xMismatchBomb], 'vp8x-bomb.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+    const webpVp8xMismatchSmall = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'VP8L', payload: makeVp8lPayload(4, 4) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpVp8xMismatchSmall], 'vp8x-diff.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+
+    // 7b. アニメーション WebP（VP8X animation flag / ANIM / ANMF のみ）拒否
+    const webpAnimFlag = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2, 0x02) },
+      { fourcc: 'VP8L', payload: makeVp8lPayload(2, 2) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpAnimFlag], 'anim-flag.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+    const webpAnmfOnly = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'ANMF', payload: new Uint8Array(16) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpAnmfOnly], 'anmf-only.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+    const webpAnimChunk = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'ANIM', payload: new Uint8Array(6) },
+      { fourcc: 'VP8L', payload: makeVp8lPayload(2, 2) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpAnimChunk], 'anim-chunk.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+
+    // 7c. WebP 重複 VP8X・競合 VP8/VP8L 拒否
+    const webpDupVp8x = buildWebpFromChunks([
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'VP8X', payload: makeVp8xPayload(2, 2) },
+      { fourcc: 'VP8L', payload: makeVp8lPayload(2, 2) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpDupVp8x], 'dup-vp8x.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+    const webpConflictBitstream = buildWebpFromChunks([
+      { fourcc: 'VP8 ', payload: makeVp8Payload(2, 2) },
+      { fourcc: 'VP8L', payload: makeVp8lPayload(2, 2) },
+    ]);
+    expect(
+      (await uploadFile(new File([webpConflictBitstream], 'conflict.webp', { type: 'image/webp' }))).status
+    ).toBe(400);
+
+    // 7d. APNG（acTL チャンク）および重複 IHDR PNG 拒否
+    const apngBytes = insertPngChunkBeforeIend(VALID_PNG_BYTES, 'acTL', new Uint8Array(8));
+    expect(
+      (await uploadFile(new File([apngBytes], 'anim.png', { type: 'image/png' }))).status
+    ).toBe(400);
+    const dupIhdrPng = insertPngChunkBeforeIend(
+      VALID_PNG_BYTES,
+      'IHDR',
+      VALID_PNG_BYTES.slice(16, 29)
+    );
+    expect(
+      (await uploadFile(new File([dupIhdrPng], 'dup-ihdr.png', { type: 'image/png' }))).status
+    ).toBe(400);
+
+    // 7e. JPEG 重複 SOF0 および EOI 後の余計なデータ拒否
+    const extraSof0 = new Uint8Array([
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    const dupSofJpeg = new Uint8Array(VALID_JPEG_BYTES.byteLength + extraSof0.byteLength);
+    dupSofJpeg.set(VALID_JPEG_BYTES.slice(0, 2), 0); // SOI
+    dupSofJpeg.set(extraSof0, 2);
+    dupSofJpeg.set(VALID_JPEG_BYTES.slice(2), 2 + extraSof0.byteLength);
+    expect(
+      (await uploadFile(new File([dupSofJpeg], 'dup-sof.jpg', { type: 'image/jpeg' }))).status
+    ).toBe(400);
+    const trailingJpeg = new Uint8Array(VALID_JPEG_BYTES.byteLength + 4);
+    trailingJpeg.set(VALID_JPEG_BYTES, 0);
+    trailingJpeg.set([0xde, 0xad, 0xbe, 0xef], VALID_JPEG_BYTES.byteLength);
+    expect(
+      (await uploadFile(new File([trailingJpeg], 'trailing.jpg', { type: 'image/jpeg' }))).status
     ).toBe(400);
 
     // 8. 過大ファイル（画像上限 + 1 バイト、リクエスト全体上限未満）を 400 拒否

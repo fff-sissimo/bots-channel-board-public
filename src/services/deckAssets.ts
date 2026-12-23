@@ -157,7 +157,14 @@ function parsePngStructure(bytes: Uint8Array): ParsedImageStructure | null {
       }
       width = readU32BE(bytes, dataStart);
       height = readU32BE(bytes, dataStart + 4);
+      assertValidDimensions(width, height);
       sawIhdr = true;
+    } else if (type === 'IHDR') {
+      throw new LoginBgValidationError('PNG に重複した IHDR チャンクが含まれています。');
+    } else if (type === 'acTL' || type === 'fcTL' || type === 'fdAT') {
+      throw new LoginBgValidationError(
+        'アニメーション PNG（APNG）は登録できません。静止画 PNG を使用してください。'
+      );
     } else if (type === 'IDAT') {
       if (length > 0) sawIdat = true;
     } else if (type === 'IEND') {
@@ -178,7 +185,6 @@ function parsePngStructure(bytes: Uint8Array): ParsedImageStructure | null {
     );
   }
 
-  assertValidDimensions(width, height);
   return { mimeType: 'image/png', width, height };
 }
 
@@ -231,11 +237,15 @@ function parseJpegStructure(bytes: Uint8Array): ParsedImageStructure | null {
     }
 
     if (JPEG_SOF_MARKERS.has(marker)) {
+      if (sawSof) {
+        throw new LoginBgValidationError('JPEG に重複したフレームヘッダー（SOF）が含まれています。');
+      }
       if (segLen < 8) {
         throw new LoginBgValidationError('JPEG フレームヘッダー（SOF）が不正です。');
       }
       height = readU16BE(bytes, offset + 3);
       width = readU16BE(bytes, offset + 5);
+      assertValidDimensions(width, height);
       sawSof = true;
     }
 
@@ -279,7 +289,12 @@ function parseJpegStructure(bytes: Uint8Array): ParsedImageStructure | null {
     );
   }
 
-  assertValidDimensions(width, height);
+  if (offset !== bytes.byteLength) {
+    throw new LoginBgValidationError(
+      'JPEG の終端（EOI）の後ろに不正なデータが含まれています。'
+    );
+  }
+
   return { mimeType: 'image/jpeg', width, height };
 }
 
@@ -300,9 +315,11 @@ function parseWebpStructure(bytes: Uint8Array): ParsedImageStructure | null {
   }
 
   let offset = 12;
-  let width = 0;
-  let height = 0;
-  let sawDimensions = false;
+  let vp8xWidth: number | null = null;
+  let vp8xHeight: number | null = null;
+  let sawVp8x = false;
+  let bitstreamWidth: number | null = null;
+  let bitstreamHeight: number | null = null;
   let sawBitstream = false;
 
   while (offset + 8 <= bytes.byteLength) {
@@ -314,7 +331,45 @@ function parseWebpStructure(bytes: Uint8Array): ParsedImageStructure | null {
       throw new LoginBgValidationError('WebP のチャンクが途中で切れているか破損しています。');
     }
 
-    if (fourcc === 'VP8 ') {
+    if (fourcc === 'ANIM' || fourcc === 'ANMF') {
+      throw new LoginBgValidationError(
+        'アニメーション WebP は登録できません。静止画 WebP を使用してください。'
+      );
+    }
+
+    if (fourcc === 'VP8X') {
+      if (sawVp8x) {
+        throw new LoginBgValidationError('WebP に重複した VP8X ヘッダーが含まれています。');
+      }
+      if (sawBitstream) {
+        throw new LoginBgValidationError('WebP の VP8X ヘッダー位置が不正です。');
+      }
+      if (chunkSize < 10) {
+        throw new LoginBgValidationError('WebP (VP8X) ヘッダーが不正です。');
+      }
+      if ((bytes[payloadStart] & 0x02) !== 0) {
+        throw new LoginBgValidationError(
+          'アニメーション WebP（VP8X animation flag）は登録できません。静止画 WebP を使用してください。'
+        );
+      }
+      vp8xWidth =
+        1 +
+        (bytes[payloadStart + 4] |
+          (bytes[payloadStart + 5] << 8) |
+          (bytes[payloadStart + 6] << 16));
+      vp8xHeight =
+        1 +
+        (bytes[payloadStart + 7] |
+          (bytes[payloadStart + 8] << 8) |
+          (bytes[payloadStart + 9] << 16));
+      assertValidDimensions(vp8xWidth, vp8xHeight);
+      sawVp8x = true;
+    } else if (fourcc === 'VP8 ') {
+      if (sawBitstream) {
+        throw new LoginBgValidationError(
+          'WebP に重複または競合する画像チャンク（VP8 / VP8L）が含まれています。'
+        );
+      }
       if (chunkSize < 10) {
         throw new LoginBgValidationError('WebP (VP8) チャンクが不正です。');
       }
@@ -326,53 +381,54 @@ function parseWebpStructure(bytes: Uint8Array): ParsedImageStructure | null {
       if (!isKeyframe || !validStartCode) {
         throw new LoginBgValidationError('WebP (VP8) キーフレームヘッダーが不正です。');
       }
-      if (!sawDimensions) {
-        width = readU16LE(bytes, payloadStart + 6) & 0x3fff;
-        height = readU16LE(bytes, payloadStart + 8) & 0x3fff;
-        sawDimensions = true;
-      }
+      const w = readU16LE(bytes, payloadStart + 6) & 0x3fff;
+      const h = readU16LE(bytes, payloadStart + 8) & 0x3fff;
+      assertValidDimensions(w, h);
+      bitstreamWidth = w;
+      bitstreamHeight = h;
       sawBitstream = true;
     } else if (fourcc === 'VP8L') {
+      if (sawBitstream) {
+        throw new LoginBgValidationError(
+          'WebP に重複または競合する画像チャンク（VP8 / VP8L）が含まれています。'
+        );
+      }
       if (chunkSize < 5 || bytes[payloadStart] !== 0x2f) {
         throw new LoginBgValidationError('WebP (VP8L) ヘッダーが不正です。');
       }
-      if (!sawDimensions) {
-        const bits = readU32LE(bytes, payloadStart + 1);
-        width = (bits & 0x3fff) + 1;
-        height = ((bits >>> 14) & 0x3fff) + 1;
-        sawDimensions = true;
-      }
-      sawBitstream = true;
-    } else if (fourcc === 'VP8X') {
-      if (chunkSize < 10) {
-        throw new LoginBgValidationError('WebP (VP8X) ヘッダーが不正です。');
-      }
-      width =
-        1 +
-        (bytes[payloadStart + 4] |
-          (bytes[payloadStart + 5] << 8) |
-          (bytes[payloadStart + 6] << 16));
-      height =
-        1 +
-        (bytes[payloadStart + 7] |
-          (bytes[payloadStart + 8] << 8) |
-          (bytes[payloadStart + 9] << 16));
-      sawDimensions = true;
-    } else if (fourcc === 'ANMF') {
+      const bits = readU32LE(bytes, payloadStart + 1);
+      const w = (bits & 0x3fff) + 1;
+      const h = ((bits >>> 14) & 0x3fff) + 1;
+      assertValidDimensions(w, h);
+      bitstreamWidth = w;
+      bitstreamHeight = h;
       sawBitstream = true;
     }
 
     offset = paddedEnd;
   }
 
-  if (offset !== bytes.byteLength || !sawDimensions || !sawBitstream) {
+  if (
+    offset !== bytes.byteLength ||
+    !sawBitstream ||
+    bitstreamWidth === null ||
+    bitstreamHeight === null
+  ) {
     throw new LoginBgValidationError(
-      'WebP のチャンク整合性または画像データを確認できませんでした。'
+      'WebP のチャンク整合性または静止画データを確認できませんでした。'
     );
   }
 
-  assertValidDimensions(width, height);
-  return { mimeType: 'image/webp', width, height };
+  if (
+    sawVp8x &&
+    (vp8xWidth !== bitstreamWidth || vp8xHeight !== bitstreamHeight)
+  ) {
+    throw new LoginBgValidationError(
+      'WebP の VP8X 宣言寸法と実ビットストリーム寸法が一致しません。'
+    );
+  }
+
+  return { mimeType: 'image/webp', width: bitstreamWidth, height: bitstreamHeight };
 }
 
 function verifyImageBytesStructure(bytes: Uint8Array): ParsedImageStructure {
