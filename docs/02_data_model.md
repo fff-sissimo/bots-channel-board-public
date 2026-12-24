@@ -223,7 +223,7 @@ R2 を追加せず D1 単独で完結させるため、以下の補助テーブ�
 - **`deck_revoked_sessions`（`migrations/0005_deck_sessions.sql`）**:
   - カラム: `jti` (PK), `expires_at`（インデックス: `idx_deck_revoked_sessions_expires`）。観測デッキ・管理画面のログアウト済みセッションIDを保持し、期限切れレコードは Cron 巡回（`patrol`）で清掃する。
 - **`deck_assets`（`migrations/0006_deck_assets.sql`）**:
-  - カラム: `asset_key` (PK、例: `'login_background'`), `mime_type`, `data_base64`, `byte_size`, `sha256`, `updated_at`。観測デッキ共通の公開装飾用背景画像（検証済み静止画 PNG / JPEG / WebP、上限 750 KB）を保持する。
+  - カラム: `asset_key` (PK、例: `'login_background'`), `mime_type`, `data_base64`, `byte_size`, `sha256`, `updated_at`。観測デッキ共通の公開装飾用背景画像（構造検証済みの静止画 PNG / JPEG / WebP、上限 750 KiB＝768,000 bytes。完全なデコード／再エンコードではなく構造検証を実施）を保持する。
 - **`deck_asset_state`（`migrations/0007_deck_asset_audit.sql`）**:
   - カラム: `asset_key` (PK), `version` (`INTEGER NOT NULL DEFAULT 0`), `updated_by_type`, `updated_by_id`, `sha256`, `updated_at`, `last_op_id`。
   - `expected_version` による楽観ロック（CAS）と、`last_op_id` を用いた単一 D1 `batch()` トランザクション内の原子更新（CAS成立時のみ `deck_assets` と `deck_asset_audit` を反映）を担う。`deck_assets.sha256` と不整合がある場合は `409 STATE_DRIFT` で更新を拒否する。

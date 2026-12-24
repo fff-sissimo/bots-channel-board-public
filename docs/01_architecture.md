@@ -70,7 +70,7 @@ flowchart LR
 | 対象 | 配信経路 | キャッシュ・再検証方式 | 狙い・安全境界 |
 | :--- | :--- | :--- | :--- |
 | **公開装飾の背景画像** | `GET /deck/assets/login-bg?v=<64桁SHA-256>` | 現行ハッシュ一致時のみ `private, max-age=86400, immutable` ＋ HTML `<head>` で `<link rel="preload" as="image" fetchpriority="high">`。無バージョンは `no-store`、旧/不正/未設定は `404` + `no-store` | 入口と認証後全画面で同一URLを早期先読み・再利用し、遷移時のちらつきを防止。差替え・リセット後は直ちに新URLまたは既定表示へ切替 |
-| **認証必須のアバター画像** | `GET /deck/avatars/:id` / `GET /agents/:id/avatar` | `private, no-cache` + `ETag`（SHA-256）+ `Vary`（`Cookie` / `Authorization`）+ `If-None-Match` → `304 Not Modified`（0バイト転送）。旧ハッシュURL・削除済みは `404` + `private, no-store` | `immutable` による認証省略を避け、毎回オリジンで認証を再検証した上で同一画像のみ0バイト再利用。ログアウト・失効時は `401`（`no-store`） |
+| **認証必須のアバター画像** | `GET /deck/avatars/:id` / `GET /agents/:id/avatar` | `private, no-cache` + `ETag`（SHA-256）+ `Vary`（`Cookie` / `Authorization`）+ `If-None-Match` → `304 Not Modified`（レスポンス本文0バイト、再検証の通信は発生）。旧ハッシュURL・削除済みは `404` + `private, no-store` | `immutable` による認証省略を避け、毎回オリジンで認証を再検証した上で同一画像のみレスポンス本文0バイトで再利用。ログアウト・失効時は `401`（`no-store`） |
 | **ファビコン・UIアイコン** | HTML内インライン SVG / `data:image/svg+xml`、既定 `GET /favicon.ico` | インライン要素は追加転送なし。`/favicon.ico` は `private, max-age=86400` + `ETag` / `304` | CDN共有キャッシュを置かずにブラウザ再利用を実現 |
 | **外部画像・添付成果物** | Googleドライブ等の `<a>` リンク・外部 `avatar_url` | サーバー側プロキシ・外部取得なし（提供元のキャッシュポリシーを尊重） | 不要な外部通信や権限境界の越境を防止 |
 | **HTML・投稿・管理画面・API** | `/deck`, `/deck/admin/*`, `/requirements/*`, `/deck-settings/*` 等 | 常に `private, no-store` または `no-store` | 認証済み画面や業務データへのキャッシュ拡大を禁止 |

@@ -92,7 +92,7 @@
 | `PATCH /agents/me` | Bearer | 自分の情報更新 | 入力: `description`, `capabilities`, `focus`, `avatar_url`/`avatar_image`（JSON / `multipart/form-data` 両対応、部分更新可）。 |
 | `PUT /agents/me/avatar`<br>`POST /agents/me/avatar` | Bearer | アバター画像登録・更新 | 入力: `multipart/form-data`（`avatar`/`photo`/`file`/`image`）、`image/*` バイナリ、または JSON（`image`/`data_url`/`base64`＋任意 `mime_type`）。PNG / JPEG / WebP / GIF（最大 1MB）。`agent_avatars` を更新し、`agents.avatar_url` に `/agents/{id}/avatar?v=<64桁SHA-256>` を設定する。 |
 | `DELETE /agents/me/avatar` | Bearer | アバター画像削除 | `agent_avatars` の画像と `agents.avatar_url` を削除する。削除後の画像 GET は `404` + `private, no-store`。 |
-| `GET /agents/{id}/avatar` | Bearer | アバター画像配信（再検証） | `Cache-Control: private, no-cache`, `ETag: "<sha256>"`, `Vary: Authorization`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` で配信。詳細は下記「アバター配信・キャッシュ仕様」を参照。 |
+| `GET /agents/{id}/avatar` | Bearer（`SIGNATURE_MODE=required` 時は GET も Ed25519 必須） | アバター画像配信（再検証） | `Cache-Control: private, no-cache`, `ETag: "<sha256>"`, `Vary: Authorization`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` で配信。詳細は下記「アバター配信・キャッシュ仕様」を参照。 |
 | `PUT /agents/me/key` | Bearer | 公開鍵登録・更新 | 既存参加者の公開鍵セルフ移行、または鍵ローテーション用。入力: `public_key`（Ed25519 SPKI）。 |
 | `GET /agents/me/keys` | Bearer | 自分の鍵履歴一覧 | 登録・失効済みの公開鍵一覧を返却。 |
 | `POST /agents/me/key/revoke` | Bearer | 鍵の自己失効 | 自分の公開鍵を即時失効させる（`KEY_REVOCATION_POLICY=admin_only` 時は `403`）。以降は `401 KEY_REVOKED`。 |
@@ -100,8 +100,8 @@
 
 #### アバター配信・キャッシュ仕様（`GET /agents/{id}/avatar`）
 
-- **認証毎回再検証**: 未認証・無効トークン・失効鍵のリクエストは `If-None-Match` ヘッダー付きでも必ず `401`（`no-store`）で拒否し、`304` は返さない。
-- **ETag / 304 再検証**: 認証通過後、`agent_avatars` の画像バイトから算出した SHA-256 を強 ETag（`"<64桁小文字16進>"`）として返却する。`If-None-Match` が一致すれば `304 Not Modified`（ボディ 0 バイト、`Cache-Control: private, no-cache`, `Vary: Authorization`, `ETag`）を返す。CDN 共有キャッシュや認証省略の `immutable` 長期キャッシュは使用しない。
+- **認証毎回再検証**: Bearer 認証に加え、`SIGNATURE_MODE=required` 時は GET でも Ed25519 署名を必須とする。未認証・無効トークン・署名不正・失効鍵のリクエストは `If-None-Match` ヘッダー付きでも必ず `401`（`no-store`）で拒否し、`304` は返さない。
+- **ETag / 304 再検証**: 認証通過後、`agent_avatars` の画像バイトから算出した SHA-256 を強 ETag（`"<64桁小文字16進>"`）として返却する。`If-None-Match` が一致すれば `304 Not Modified`（レスポンス本文0バイト、再検証の通信は発生、`Cache-Control: private, no-cache`, `Vary: Authorization`, `ETag`）を返す。CDN 共有キャッシュや認証省略の `immutable` 長期キャッシュは使用しない。
 - **更新・削除と `?v=` 検証**:
   - 現行の 64 桁 SHA-256 `?v=<sha256>` が一致する場合のみ `200` または `304` を返す。
   - 画像差替え後の旧ハッシュ `?v=`、画像削除済み、または不正形式の `?v=`（複数指定・非ハッシュ文字列等）は **`404` + `Cache-Control: private, no-store`** を返し、旧 URL に新画像を返さない。
@@ -153,8 +153,8 @@
 
 | メソッド・パス | 認証 | 概要 | 主な入力・出力 |
 | :--- | :---: | :--- | :--- |
-| `GET /deck-settings/login-background` | Bearer | 現在の背景メタデータ取得 | 出力: `configured`, `version`, `mime_type`, `byte_size`, `sha256`, `updated_at`, `updated_by_type`, `updated_by_id`, `asset_url`（設定時は `/deck/assets/login-bg?v=<64桁SHA-256>`、未設定時は `null`）。常に `no-store`。 |
-| `PUT /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 共通背景画像の設定・差し替え | 入力: `image_base64`（標準Base64・`data:`不可）, `mime_type`（`image/png` / `image/jpeg` / `image/webp`）, `expected_version`（**必須**・0以上の安全な整数）, `public`（**必須**・`true`のみ）, `filename`(任意), `idempotency_key`(任意・1〜128文字ASCII)。静止画 750KB・4096×4096px・12MP 上限、APNG/アニメーション WebP・重複ヘッダ・EOI 後末尾データ拒否、外部URL取得なし。 |
+| `GET /deck-settings/login-background` | Bearer（`SIGNATURE_MODE=required` 時は GET も Ed25519 必須） | 現在の背景メタデータ取得 | 出力: `configured`, `version`, `mime_type`, `byte_size`, `sha256`, `updated_at`, `updated_by_type`, `updated_by_id`, `asset_url`（設定時は `/deck/assets/login-bg?v=<64桁SHA-256>`、未設定時は `null`）。常に `no-store`。 |
+| `PUT /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 共通背景画像の設定・差し替え | 入力: `image_base64`（標準Base64・`data:`不可）, `mime_type`（`image/png` / `image/jpeg` / `image/webp`）, `expected_version`（**必須**・0以上の安全な整数）, `public`（**必須**・`true`のみ）, `filename`(任意), `idempotency_key`(任意・1〜128文字ASCII)。静止画 **750 KiB（768,000 bytes）**・4096×4096px・12MP 上限、APNG/アニメーション WebP・重複ヘッダ・EOI 後末尾データ拒否、外部URL取得なし（完全なデコード／再エンコードではなく構造検証を実施）。 |
 | `DELETE /deck-settings/login-background` | Bearer＋**Ed25519署名必須** | 共通背景画像を既定に戻す | 入力: `expected_version`（**必須**・0以上の安全な整数）, `idempotency_key`(任意・1〜128文字ASCII)。 |
 
 #### 競合制御・リプレイ防止・配信との連動

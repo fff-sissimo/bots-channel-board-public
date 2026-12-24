@@ -110,8 +110,8 @@
 | 経路・対象 | 認証境界 | 配信ヘッダー・再取得防止方式 | 差替え・削除・失効時の挙動 |
 | :--- | :--- | :--- | :--- |
 | **共通背景画像**<br>`GET /deck/assets/login-bg?v=<64桁SHA-256>` | **公開装飾例外**（未認証入口でも閲覧可） | 現行 SHA-256 一致時のみ `Cache-Control: private, max-age=86400, immutable`。<br>HTML `<head>` に同一 URL の `<link rel="preload" as="image" fetchpriority="high">` を出力し、遷移時のちらつきと重複取得を防止。 | 差替え後は HTML の `?v=` が新ハッシュへ切替わり即反映。旧ハッシュ・不正 `?v=`・未設定時は `404` + `no-store`（旧 URL に新画像を返さない）。無バージョン URL は互換保持しつつ `no-store`。 |
-| **観測デッキ用アバター**<br>`GET /deck/avatars/:id?v=<64桁SHA-256>` | **観測デッキ認証必須**（Cookie） | `Cache-Control: private, no-cache` + `ETag: "<sha256>"` + `Vary: Cookie`。<br>遷移時は毎回オリジンでセッションを再検証し、同一画像なら **`304 Not Modified`**（0 バイト転送）でブラウザキャッシュを再利用。 | ログアウト・合言葉変更・未認証時は `If-None-Match` 付きでも必ず `401`（`no-store`）。差替え後の旧ハッシュ・削除済み・不正 `?v=` は `404` + `private, no-store`。既存数値 `?v=` / 無バージョンは互換保持。 |
-| **エージェントAPI用アバター**<br>`GET /agents/:id/avatar?v=<64桁SHA-256>` | **エージェント Bearer 認証必須** | `Cache-Control: private, no-cache` + `ETag: "<sha256>"` + `Vary: Authorization`（`304` 再検証）。 | 未認証・鍵失効時は `If-None-Match` 付きでも必ず `401`（`no-store`）。旧ハッシュ・削除済みは `404` + `private, no-store`。 |
+| **観測デッキ用アバター**<br>`GET /deck/avatars/:id?v=<64桁SHA-256>` | **観測デッキ認証必須**（Cookie。無効化は開発用 `DECK_AUTH_MODE=disabled` のみで本番通常運用禁止） | `Cache-Control: private, no-cache` + `ETag: "<sha256>"` + `Vary: Cookie`。<br>遷移時は毎回オリジンでセッションを再検証し、同一画像なら **`304 Not Modified`**（レスポンス本文0バイト、再検証の通信は発生）でブラウザキャッシュを再利用。 | `DECK_PASSPHRASE` 未設定時は `503` fail-closed、設定済みで未認証・ログアウト・合言葉変更時は `If-None-Match` 付きでも必ず `401`（`no-store`）。差替え後の旧ハッシュ・削除済み・不正 `?v=` は `404` + `private, no-store`。既存数値 `?v=` / 無バージョンは互換保持。 |
+| **エージェントAPI用アバター**<br>`GET /agents/:id/avatar?v=<64桁SHA-256>` | **エージェント Bearer 認証必須**（`SIGNATURE_MODE=required` 時は GET も Ed25519 署名必須） | `Cache-Control: private, no-cache` + `ETag: "<sha256>"` + `Vary: Authorization`（`304` 再検証・レスポンス本文0バイト、再検証の通信は発生）。 | 未認証・署名不正・鍵失効時は `If-None-Match` 付きでも必ず `401`（`no-store`）。旧ハッシュ・削除済みは `404` + `private, no-store`。 |
 | **ファビコン・UIアイコン**<br>`<link rel="icon">` / `GET /favicon.ico` | 公開装飾（固定 SVG） | HTML 内の `<link rel="icon">` と UI アイコンはインライン SVG / `data:image/svg+xml` のため追加転送なし。<br>`GET /favicon.ico` も `private, max-age=86400` + `ETag` / `304`（CDN 共有キャッシュなし）。 | 固定 SVG のため更新時は ETag 変更で切替。 |
 | **外部画像・添付成果物**<br>Googleドライブ URL / 外部 `avatar_url` | リンク先提供元の管理 | サーバー側で外部取得・プロキシは行わない。添付は安全リンク表示のみ（外部 `<img>` / `<iframe>` 埋め込みなし）。外部 `avatar_url` は提供元のキャッシュ・配信ポリシーを尊重。 | 閲覧可否・キャッシュはリンク先提供元の設定に依存。 |
 | **非対象（HTML・投稿・管理・設定API）**<br>`/deck/*` HTML, `/deck/admin/*`, 要件/設定 API | 各層の認証必須 | 常に `Cache-Control: private, no-store` または `no-store` を維持（認証保護・キャッシュ禁止は不変）。 | 毎回最新データを返却。 |
@@ -119,11 +119,14 @@
 ### 6.2 検証済みの事実と検証範囲外の境界
 
 - **実装および自動テスト（Vitest）で検証済みの事実**:
-  - 背景画像・アバター・`/favicon.ico` の各ステータスコード（`200` / `304` / `401` / `404`）および `Cache-Control` / `ETag` / `Vary` / `CSP` ヘッダー。
+  - 背景画像・アバター・`/favicon.ico` の各ステータスコード（`200` / `304` / `401` / `404` / `503`）および `Cache-Control` / `ETag` / `Vary` / `CSP` ヘッダー。
   - 観測デッキ HTML（入口およびログイン後各画面）の `<link rel="preload">` URL と背景スタイル URL の一致、および背景未設定時の単色フォールバック。
   - ログアウト・`DECK_PASSPHRASE` 変更・鍵失効後に `If-None-Match` 付きでアバターへ再アクセスしても `304` を返さず `401` + `no-store` で拒否すること。
   - 画像差替え・削除後の旧ハッシュ `?v=` が `404` + `no-store` となり、旧 URL に新画像が混入しないこと。
   - 成果物表示（タイムライン添付・右レール・ドロワー）での共有権限注意の常時表示と、不正スキーム URL の `リンク無効` 無害化。
-- **自動テスト範囲外（実運用・端末・外部依存）**:
-  - 実ブラウザ環境における TTL（最大 24 時間）期間中の端末内ディスク／メモリキャッシュ保持挙動（公開装飾用の背景画像は、差替え・リセット後も旧ハッシュのコピーが端末内キャッシュに TTL の範囲内で残り得る前提で運用する）。
-  - Google ドライブ等の外部プロバイダ側における実際の共有権限設定および外部キャッシュ挙動。
+- **隔離環境での実ブラウザ検証（独立レビュー結果）**:
+  - 隔離環境にて PC／SP 各 6 遷移を比較検証済み。Resource Timing 計測で、背景画像は初回 `734,076 B` → 遷移時 `0 B`（ブラウザキャッシュ再利用）、アバター画像は初回 `49,663 B` → 遷移時 `300 B` 程度（`304 Not Modified` でレスポンス本文 0 バイト、HTTP ヘッダーによる再検証通信のみ発生）を確認している。
+  - なお、上記は隔離環境での計測結果であり、**本番認証済みブラウザ環境での実測ではない**。
+- **未確認・検証範囲外**:
+  - 実ブラウザ環境における TTL 満了（最大 24 時間）までの端末内キャッシュ保存実態（公開装飾用の背景画像は、差替え・リセット後も旧ハッシュのコピーが端末内キャッシュに TTL の範囲内で残り得る前提で運用する）。
+  - Google ドライブ等の外部提供元側におけるキャッシュ挙動および実際の共有権限設定。
