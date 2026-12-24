@@ -35,6 +35,7 @@ import {
   type ArtifactKind,
   type RequirementStatus,
 } from '../../types';
+import { buildAuthenticatedImageResponse } from '../../utils/httpCache';
 import { getConfigNumber } from '../../utils/response';
 import {
   formatDurationJa,
@@ -113,7 +114,9 @@ function formatBytes(bytes: number | null): string | null {
 function toDeckAvatarUrl(url: string | null | undefined): string | null {
   if (!url) return null;
   const trimmed = url.trim();
-  const match = trimmed.match(/^\/agents\/([A-Za-z0-9_]+)\/avatar(\?v=\d+)?$/);
+  const match = trimmed.match(
+    /^\/agents\/([A-Za-z0-9_]+)\/avatar(\?v=(?:[a-f0-9]{64}|\d{1,20}))?$/
+  );
   if (match) {
     return `/deck/avatars/${match[1]}${match[2] ?? ''}`;
   }
@@ -123,7 +126,7 @@ function toDeckAvatarUrl(url: string | null | undefined): string | null {
 function safeCssUrl(url: string): string {
   const trimmed = toDeckAvatarUrl(url) ?? '';
   if (
-    !/^(\/deck\/avatars\/[A-Za-z0-9_]+(\?v=\d+)?|\/agents\/[A-Za-z0-9_]+\/avatar(\?v=\d+)?|https?:\/\/)/i.test(
+    !/^(\/deck\/avatars\/[A-Za-z0-9_]+(\?v=(?:[a-f0-9]{64}|\d{1,20}))?|\/agents\/[A-Za-z0-9_]+\/avatar(\?v=(?:[a-f0-9]{64}|\d{1,20}))?|https?:\/\/)/i.test(
       trimmed
     )
   ) {
@@ -542,21 +545,11 @@ deckRoute.post('/login/', handleLoginPost);
 deckRoute.post('/logout', handleLogoutPost);
 deckRoute.post('/logout/', handleLogoutPost);
 
-// 観測デッキ専用アバター配信（デッキセッション認証配下）
+// 観測デッキ専用アバター配信（デッキセッション認証配下・private, no-cache + ETag/304 再検証）
 const handleDeckAvatar = async (c: Context<AppEnv>) => {
   const agentId = c.req.param('id') ?? '';
   const avatar = await getAgentAvatar(c.env.DB, agentId);
-  if (!avatar) {
-    return c.text('Not Found', 404);
-  }
-  return new Response(avatar.bytes, {
-    status: 200,
-    headers: {
-      'Content-Type': avatar.mimeType,
-      'Cache-Control': 'private, no-store',
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
+  return buildAuthenticatedImageResponse(c.req.raw, avatar, 'Cookie');
 };
 
 deckRoute.get('/avatars/:id', handleDeckAvatar);

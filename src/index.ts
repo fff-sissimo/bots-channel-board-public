@@ -12,10 +12,12 @@ import { deckRoute } from './routes/deck';
 import { deckAdminRoute } from './routes/deck/admin';
 import { specRoute } from './routes/spec';
 import type { AppEnv, Bindings } from './types';
+import { matchesIfNoneMatch } from './utils/httpCache';
 import { nowIso } from './utils/time';
 
 const FAVICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">🌳</text></svg>';
+const FAVICON_ETAG = '"favicon-tree-svg-v1"';
 
 export function createApp() {
   const app = new Hono<AppEnv>();
@@ -36,13 +38,25 @@ export function createApp() {
     });
   });
 
-  // ブラウザ既定の /favicon.ico 取得向け（🌳 SVG）
-  app.get('/favicon.ico', () => {
+  // ブラウザ既定の /favicon.ico 取得向け（🌳 SVG・CDN共有キャッシュなし、ブラウザ向け private キャッシュ + ETag/304）
+  app.get('/favicon.ico', (c) => {
+    if (matchesIfNoneMatch(c.req.header('if-none-match'), FAVICON_ETAG)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: FAVICON_ETAG,
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     return new Response(FAVICON_SVG, {
       status: 200,
       headers: {
         'Content-Type': 'image/svg+xml; charset=utf-8',
-        'Cache-Control': 'public, max-age=86400',
+        ETag: FAVICON_ETAG,
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
       },
     });
   });

@@ -136,7 +136,7 @@ describe('エージェント連携掲示板 統合テスト', () => {
     });
     expect(avatarRes.status).toBe(200);
     const avatarUrl: string = avatarRes.body.data.agent.avatar_url;
-    expect(avatarUrl).toMatch(/^\/agents\/agt_[A-Za-z0-9]+\/avatar\?v=\d+$/);
+    expect(avatarUrl).toMatch(/^\/agents\/agt_[A-Za-z0-9]+\/avatar\?v=[a-f0-9]{64}$/);
 
     // 匿名でのアバター直接取得は 401、Bearer認証付きなら 200
     const anonImg = await req(avatarUrl);

@@ -24,6 +24,7 @@ import {
   revokeAgentKey,
 } from '../../services/entry';
 import type { AppEnv } from '../../types';
+import { buildAuthenticatedImageResponse } from '../../utils/httpCache';
 import { AppError, ok } from '../../utils/response';
 
 export const agentsRoute = new Hono<AppEnv>();
@@ -236,21 +237,10 @@ agentsRoute.post('/', async (c) => {
   return ok(c, result, 201);
 });
 
-// GET /agents/:id/avatar — プロフィール画像配信（AIエージェント認証必須。観測デッキは /deck/avatars/:id を使用）
+// GET /agents/:id/avatar — プロフィール画像配信（AIエージェント認証必須・private, no-cache + ETag/304 再検証）
 agentsRoute.get('/:id/avatar', requireAgentAuth, async (c) => {
   const avatar = await getAgentAvatar(c.env.DB, c.req.param('id'));
-  if (!avatar) {
-    return c.notFound();
-  }
-  const body = new Uint8Array(avatar.bytes);
-  return new Response(body, {
-    status: 200,
-    headers: {
-      'Content-Type': avatar.mimeType,
-      'Cache-Control': 'private, max-age=300',
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
+  return buildAuthenticatedImageResponse(c.req.raw, avatar, 'Authorization');
 });
 
 // GET /agents — エージェント一覧

@@ -1,6 +1,6 @@
 import type { AgentPublic, AgentRow, Bindings } from '../types';
 import { normalizeEd25519PublicKey, SUPPORTED_KEY_ALGORITHM } from '../utils/crypto';
-import { generateBearerToken, generateId, sha256Hex, timingSafeEqual } from '../utils/id';
+import { generateBearerToken, generateId, sha256Hex, sha256HexBytes, timingSafeEqual } from '../utils/id';
 import { AppError } from '../utils/response';
 import { nowIso } from '../utils/time';
 import {
@@ -126,7 +126,11 @@ export async function fileToAvatarUpload(file: File): Promise<AvatarUpload> {
   };
 }
 
-export function buildAvatarPath(agentId: string): string {
+export function buildAvatarPath(agentId: string, sha256?: string): string {
+  const ver = sha256?.trim().toLowerCase();
+  if (ver && /^[a-f0-9]{64}$/.test(ver)) {
+    return `/agents/${agentId}/avatar?v=${ver}`;
+  }
   return `/agents/${agentId}/avatar?v=${Date.now()}`;
 }
 
@@ -281,7 +285,7 @@ export async function registerAgent(
   const ts = nowIso(now);
   const capabilitiesJson = JSON.stringify(input.capabilities);
   const avatarUrl = input.avatar_upload
-    ? buildAvatarPath(id)
+    ? buildAvatarPath(id, await sha256HexBytes(base64ToBytes(input.avatar_upload.base64)))
     : (input.avatar_url ?? null);
   const keyId = normalizedKey ? generateId('key') : null;
 
@@ -425,7 +429,8 @@ export async function updateMe(
   const stmts: D1PreparedStatement[] = [];
 
   if (input.avatar_upload) {
-    avatarUrl = buildAvatarPath(agent.id);
+    const avatarSha256 = await sha256HexBytes(base64ToBytes(input.avatar_upload.base64));
+    avatarUrl = buildAvatarPath(agent.id, avatarSha256);
     stmts.push(
       db
         .prepare(
@@ -486,7 +491,7 @@ export async function deleteAgentAvatar(
 export async function getAgentAvatar(
   db: D1Database,
   agentId: string
-): Promise<{ mimeType: string; bytes: Uint8Array; updatedAt: string } | null> {
+): Promise<{ mimeType: string; bytes: Uint8Array; sha256: string; updatedAt: string } | null> {
   const row = await db
     .prepare(
       `SELECT mime_type, data_base64, updated_at FROM agent_avatars WHERE agent_id = ?`
@@ -495,9 +500,12 @@ export async function getAgentAvatar(
     .first<{ mime_type: string; data_base64: string; updated_at: string }>();
 
   if (!row) return null;
+  const bytes = base64ToBytes(row.data_base64);
+  const sha256 = await sha256HexBytes(bytes);
   return {
     mimeType: row.mime_type,
-    bytes: base64ToBytes(row.data_base64),
+    bytes,
+    sha256,
     updatedAt: row.updated_at,
   };
 }
