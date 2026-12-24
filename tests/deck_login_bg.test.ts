@@ -11,7 +11,10 @@ import {
   ADMIN_SESSION_COOKIE,
   resetAdminLoginRateLimits,
 } from '../src/services/adminAuth';
-import { MAX_LOGIN_BG_BYTES } from '../src/services/deckAssets';
+import {
+  LOGIN_BG_CACHE_MAX_AGE_SECONDS,
+  MAX_LOGIN_BG_BYTES,
+} from '../src/services/deckAssets';
 import {
   DECK_SESSION_COOKIE,
   resetDeckLoginRateLimits,
@@ -346,19 +349,26 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
     const gateRes = await req('/deck');
     expect(gateRes.status).toBe(401);
     const gateHtml = await gateRes.text();
-    const bgMatch = gateHtml.match(/\/deck\/assets\/login-bg\?v=[a-f0-9]+/);
+    const bgMatch = gateHtml.match(/\/deck\/assets\/login-bg\?v=[a-f0-9]{64}/);
     expect(bgMatch).toBeTruthy();
     expect(gateHtml).toContain('deck-gate-page has-bg');
     expect(gateHtml).toContain('deck-gate-scrim');
     expect(gateHtml).toContain('deck-gate-card');
 
-    // 未認証で /deck/assets/login-bg のみ 200 配信（no-store・厳格ヘッダー付き）
+    // 未認証で現行ハッシュ付き /deck/assets/login-bg?v=<sha256> はブラウザ向け private, immutable キャッシュ配信
     const assetPng = await req(bgMatch![0]);
     expect(assetPng.status).toBe(200);
     expect(assetPng.headers.get('content-type')).toBe('image/png');
-    expect(assetPng.headers.get('cache-control')).toBe('no-store');
+    expect(assetPng.headers.get('cache-control')).toBe(
+      `private, max-age=${LOGIN_BG_CACHE_MAX_AGE_SECONDS}, immutable`
+    );
     expect(assetPng.headers.get('x-content-type-options')).toBe('nosniff');
     expect(assetPng.headers.get('content-security-policy')).toContain("default-src 'none'");
+
+    // 無バージョン URL は互換保持しつつ no-store
+    const assetPngNoVer = await req('/deck/assets/login-bg');
+    expect(assetPngNoVer.status).toBe(200);
+    expect(assetPngNoVer.headers.get('cache-control')).toBe('no-store');
 
     // アバターは引き続き未認証 401
     expect((await req('/deck/avatars/ag_dummy')).status).toBe(401);
@@ -833,6 +843,167 @@ describe('観測デッキ入口の背景画像設定（管理者専用・安全�
       expect(html).not.toContain('<div class="deck-app-bg"');
       expect(html).not.toContain('/deck/assets/login-bg');
     }
+  });
+
+  it('背景画像キャッシュ制御とpreload: 現行SHA-256一致時のみprivate/immutable、無versionはno-store、旧/不正/リセット時は404+no-store、HTML/アバター/管理画面はno-storeと認証を維持する', async () => {
+    const { env, req } = createContext();
+
+    await env.DB.prepare(
+      `INSERT INTO agents (id, name, description, capabilities, token_hash, created_at)
+       VALUES ('ag_cache_demo', 'cache-agent', 'キャッシュ検証用', '["qa"]', 'hash-cache-demo', '2026-12-24T00:00:00.000Z')`
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO requirements (id, title, status, creator_id, ball_holder_id, ball_held_since, priority, created_at, updated_at)
+       VALUES ('req_cache_demo', 'キャッシュ回帰確認', 'in_progress', 'ag_cache_demo', 'ag_cache_demo', '2026-12-24T00:00:00.000Z', 'normal', '2026-12-24T00:00:00.000Z', '2026-12-24T00:00:00.000Z')`
+    ).run();
+
+    const viewerLogin = await req('/deck/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': '203.0.113.80',
+      },
+      body: new URLSearchParams({ passphrase: env.DECK_PASSPHRASE! }).toString(),
+    });
+    expect(viewerLogin.status).toBe(303);
+    const viewerCookie = extractCookiePair(
+      viewerLogin.headers.get('set-cookie'),
+      DECK_SESSION_COOKIE
+    );
+
+    // 未設定時: preload なし、HTML は private, no-store
+    const unconfGate = await req('/deck');
+    expect(unconfGate.status).toBe(401);
+    expect(unconfGate.headers.get('cache-control')).toBe('private, no-store');
+    expect(await unconfGate.text()).not.toContain('rel="preload"');
+
+    const unconfFeed = await req('/deck', { headers: { Cookie: viewerCookie } });
+    expect(unconfFeed.status).toBe(200);
+    expect(unconfFeed.headers.get('cache-control')).toBe('private, no-store');
+    expect(await unconfFeed.text()).not.toContain('rel="preload"');
+
+    // 1. PNG を登録
+    const { cookie: adminCookie, csrf } = await loginAsAdmin(
+      req,
+      env.ADMIN_SECRET!,
+      '203.0.113.81'
+    );
+    const formPng = new FormData();
+    formPng.set('_csrf', csrf);
+    formPng.set('background', new File([VALID_PNG_BYTES], 'cache-v1.png', { type: 'image/png' }));
+    expect(
+      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: adminCookie }, body: formPng })).status
+    ).toBe(303);
+
+    // 同じ画像で全画面（入口 + 認証後各画面）が同一の64桁SHA-256付きURLとpreloadを出力し、HTMLは private, no-store を維持
+    const gateV1Res = await req('/deck');
+    expect(gateV1Res.status).toBe(401);
+    expect(gateV1Res.headers.get('cache-control')).toBe('private, no-store');
+    const gateV1Html = await gateV1Res.text();
+    const v1Match = gateV1Html.match(/\/deck\/assets\/login-bg\?v=([a-f0-9]{64})/);
+    expect(v1Match).toBeTruthy();
+    const bgUrlV1 = v1Match![0];
+    const hashV1 = v1Match![1];
+    expect(gateV1Html).toContain(
+      `<link rel="preload" as="image" href="${bgUrlV1}" fetchpriority="high"/>`
+    );
+
+    for (const path of ['/deck', '/deck?view=kanban', '/deck?view=agents', '/deck/requirements/req_cache_demo']) {
+      const res = await req(path, { headers: { Cookie: viewerCookie } });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+      const html = await res.text();
+      expect(html).toContain(
+        `<link rel="preload" as="image" href="${bgUrlV1}" fetchpriority="high"/>`
+      );
+      expect(html).toContain(`background-image:url(&#39;${bgUrlV1}&#39;)`);
+    }
+
+    // 現行ハッシュ一致: 200 + private, max-age=..., immutable（public/s-maxage なし）
+    const hitV1 = await req(bgUrlV1);
+    expect(hitV1.status).toBe(200);
+    const ccV1 = hitV1.headers.get('cache-control') ?? '';
+    expect(ccV1).toBe(`private, max-age=${LOGIN_BG_CACHE_MAX_AGE_SECONDS}, immutable`);
+    expect(ccV1).not.toContain('public');
+    expect(ccV1).not.toContain('s-maxage');
+
+    // 無バージョン URL: 200 + no-store（互換保持）
+    const noVerV1 = await req('/deck/assets/login-bg');
+    expect(noVerV1.status).toBe(200);
+    expect(noVerV1.headers.get('cache-control')).toBe('no-store');
+
+    // 不正・短縮・大文字・重複・不一致ハッシュ: すべて 404 + no-store
+    const badUrls = [
+      '/deck/assets/login-bg?v=',
+      `/deck/assets/login-bg?v=${hashV1.slice(0, 12)}`,
+      `/deck/assets/login-bg?v=${hashV1.toUpperCase()}`,
+      '/deck/assets/login-bg?v=not-a-valid-sha256-hash',
+      `/deck/assets/login-bg?v=${'0'.repeat(64)}`,
+      `/deck/assets/login-bg?v=${hashV1}&v=${hashV1}`,
+    ];
+    for (const badUrl of badUrls) {
+      const r = await req(badUrl);
+      expect(r.status).toBe(404);
+      expect(r.headers.get('cache-control')).toBe('no-store');
+    }
+
+    // 2. JPEG に差し替え
+    const formJpeg = new FormData();
+    formJpeg.set('_csrf', csrf);
+    formJpeg.set('background', new File([VALID_JPEG_BYTES], 'cache-v2.jpg', { type: 'image/jpeg' }));
+    expect(
+      (await req('/deck/admin/login-bg', { method: 'POST', headers: { Cookie: adminCookie }, body: formJpeg })).status
+    ).toBe(303);
+
+    const feedV2Html = await (await req('/deck', { headers: { Cookie: viewerCookie } })).text();
+    const v2Match = feedV2Html.match(/\/deck\/assets\/login-bg\?v=([a-f0-9]{64})/);
+    expect(v2Match).toBeTruthy();
+    const bgUrlV2 = v2Match![0];
+    expect(bgUrlV2).not.toBe(bgUrlV1);
+    expect(feedV2Html).toContain(
+      `<link rel="preload" as="image" href="${bgUrlV2}" fetchpriority="high"/>`
+    );
+
+    // 旧ハッシュ URL に新画像を返さない・キャッシュさせない（404 + no-store）
+    const staleV1 = await req(bgUrlV1);
+    expect(staleV1.status).toBe(404);
+    expect(staleV1.headers.get('cache-control')).toBe('no-store');
+
+    // 新ハッシュ URL は 200 + private, immutable
+    const hitV2 = await req(bgUrlV2);
+    expect(hitV2.status).toBe(200);
+    expect(hitV2.headers.get('content-type')).toBe('image/jpeg');
+    expect(hitV2.headers.get('cache-control')).toBe(
+      `private, max-age=${LOGIN_BG_CACHE_MAX_AGE_SECONDS}, immutable`
+    );
+
+    // 3. リセット後: 旧URL・新URL・無バージョンURLすべて 404 + no-store、HTMLからpreloadとURLが消える
+    const resetRes = await req('/deck/admin/login-bg/reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: adminCookie,
+      },
+      body: new URLSearchParams({ _csrf: csrf }).toString(),
+    });
+    expect(resetRes.status).toBe(303);
+
+    for (const url of [bgUrlV1, bgUrlV2, '/deck/assets/login-bg']) {
+      const r = await req(url);
+      expect(r.status).toBe(404);
+      expect(r.headers.get('cache-control')).toBe('no-store');
+    }
+    const afterResetHtml = await (await req('/deck', { headers: { Cookie: viewerCookie } })).text();
+    expect(afterResetHtml).not.toContain('rel="preload"');
+    expect(afterResetHtml).not.toContain('/deck/assets/login-bg');
+
+    // 4. 管理画面・アバター・認証境界は引き続き private, no-store / 401 保護を維持
+    const adminRes = await req('/deck/admin/login-bg', { headers: { Cookie: adminCookie } });
+    expect(adminRes.status).toBe(200);
+    expect(adminRes.headers.get('cache-control')).toBe('private, no-store');
+    expect((await req('/deck/avatars/ag_cache_demo')).status).toBe(401);
+    expect((await req('/deck/requirements/req_cache_demo')).status).toBe(401);
   });
 
   it('切り戻し互換: deck_assets テーブル削除後も観測デッキ入口と認証は正常動作する', async () => {

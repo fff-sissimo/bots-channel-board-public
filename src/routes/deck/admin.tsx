@@ -415,7 +415,7 @@ const AdminLoginBgPage: FC<{
       <section class="admin-card">
         <h2 class="admin-h2">背景画像をアップロード・差し替え</h2>
         <div role="note" class="admin-alert is-warn">
-          適用範囲と公開範囲の注意: ここで設定した背景画像は、ログイン後の観測デッキ全画面だけでなく<strong>未認証の合言葉入口（<code>/deck</code>）でも誰でも閲覧できます</strong>。個人情報・機密情報・非公開データを含む画像はアップロードしないでください。
+          適用範囲と公開範囲の注意: ここで設定した背景画像は、ログイン後の観測デッキ全画面だけでなく<strong>未認証の合言葉入口（<code>/deck</code>）でも誰でも閲覧できます</strong>。また、遷移時のちらつきを防ぐため現行 SHA-256 ハッシュ付き URL のみブラウザ側で一時キャッシュ（<code>private, max-age=86400, immutable</code>・CDN共有キャッシュなし）されます。差し替え・リセット後は直ちに新しい背景または既定表示へ切り替わりますが、以前の画像ファイル自体は TTL（最大24時間）の範囲内で端末内ブラウザキャッシュに残り得るため、個人情報・機密情報・非公開データを含む画像はアップロードしないでください。
         </div>
         <p class="admin-help">
           対応形式: <strong>PNG / JPEG / WebP</strong>（最大{' '}

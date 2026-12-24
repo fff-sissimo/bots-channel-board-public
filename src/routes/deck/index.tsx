@@ -5,6 +5,8 @@ import {
   buildLoginBgUrl,
   getLoginBackgroundBinary,
   getLoginBackgroundMeta,
+  LOGIN_BG_CACHE_MAX_AGE_SECONDS,
+  LOGIN_BG_HASH_PATTERN,
 } from '../../services/deckAssets';
 import {
   buildDeckClearCookieHeader,
@@ -217,6 +219,9 @@ const DeckGateShell: FC<{
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <meta name="robots" content="noindex, nofollow" />
       <link rel="icon" type="image/svg+xml" href={FAVICON_DATA_URI} />
+      {bgUrl && (
+        <link rel="preload" as="image" href={bgUrl} fetchpriority="high" />
+      )}
       <title>{title} — 観測デッキ</title>
       <style dangerouslySetInnerHTML={{ __html: DECK_CSS }} />
       <script
@@ -463,15 +468,60 @@ const handleLogoutPost = async (c: Context<AppEnv>) => {
   return c.redirect('/deck/login', 303);
 };
 
-// 未認証入口の装飾用背景画像のみを同一オリジンで配信（検証済み PNG / JPEG / WebP 限定）
+// 観測デッキ共通の装飾用背景画像のみを同一オリジンで配信（検証済み PNG / JPEG / WebP 限定）
+// 現行 SHA-256 全64桁の ?v= 一致時のみブラウザ向け private, immutable キャッシュを許可し、
+// 無バージョンURLは互換保持しつつ no-store、不正・旧バージョン・未設定は 404 + no-store とする
 const handleLoginBackgroundAsset = async (c: Context<AppEnv>) => {
+  const reqUrl = new URL(c.req.url);
+  const hasVParam = reqUrl.searchParams.has('v');
+  const rawV = reqUrl.searchParams.get('v');
+
+  if (hasVParam) {
+    const allV = reqUrl.searchParams.getAll('v');
+    if (allV.length !== 1 || !rawV || !LOGIN_BG_HASH_PATTERN.test(rawV)) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+  }
+
   const asset = await getLoginBackgroundBinary(c.env.DB);
   if (!asset) {
     return new Response('Not Found', {
       status: 404,
-      headers: { 'Cache-Control': 'private, no-store' },
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
   }
+
+  const currentHash = asset.sha256.trim().toLowerCase();
+  if (hasVParam) {
+    if (!LOGIN_BG_HASH_PATTERN.test(currentHash) || rawV !== currentHash) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    return new Response(asset.bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': asset.mimeType,
+        'Cache-Control': `private, max-age=${LOGIN_BG_CACHE_MAX_AGE_SECONDS}, immutable`,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      },
+    });
+  }
+
   return new Response(asset.bytes, {
     status: 200,
     headers: {
@@ -536,6 +586,9 @@ const Layout: FC<{
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <link rel="icon" type="image/svg+xml" href={FAVICON_DATA_URI} />
+      {bgUrl && (
+        <link rel="preload" as="image" href={bgUrl} fetchpriority="high" />
+      )}
       <title>{title} — 観測デッキ（閲覧専用）</title>
       <style dangerouslySetInnerHTML={{ __html: DECK_CSS }} />
       <script dangerouslySetInnerHTML={{ __html: DECK_SCRIPT }} />

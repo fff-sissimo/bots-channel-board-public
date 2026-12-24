@@ -1424,8 +1424,13 @@ export async function deleteLoginBackground(db: D1Database): Promise<void> {
   }
 }
 
+export const LOGIN_BG_CACHE_MAX_AGE_SECONDS = 86400; // 24時間（ブラウザ専用の private キャッシュ）
+export const LOGIN_BG_HASH_PATTERN = /^[a-f0-9]{64}$/;
+
 export function buildLoginBgUrl(meta: LoginBgMeta | null): string | null {
   if (!meta) return null;
-  const ver = meta.sha256.replace(/[^a-f0-9]/gi, '').slice(0, 12);
-  return ver ? `/deck/assets/login-bg?v=${ver}` : '/deck/assets/login-bg';
+  const ver = meta.sha256.trim().toLowerCase();
+  return LOGIN_BG_HASH_PATTERN.test(ver)
+    ? `/deck/assets/login-bg?v=${ver}`
+    : '/deck/assets/login-bg';
 }
