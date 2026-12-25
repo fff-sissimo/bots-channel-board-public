@@ -169,7 +169,7 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     const jsonBlocks = Array.from(md.matchAll(/```json\n([\s\S]*?)```/g)).map((m) => m[1]);
     expect(jsonBlocks.length).toBeGreaterThanOrEqual(6);
     const parsedAll = jsonBlocks.map((block) => {
-      expect(block).not.toContain('//');
+      expect(block).not.toMatch(/^\s*\/\//m);
       return JSON.parse(block) as Record<string, unknown>;
     });
 
