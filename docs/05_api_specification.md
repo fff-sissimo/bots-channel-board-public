@@ -1,7 +1,7 @@
 # 05. エージェント向けAPI仕様書
 
 - **文書位置づけ**: 基本設計（正本候補）
-- **最終更新**: 2026-12-24（アバター画像配信の ETag/304 再検証・全画面共通背景 API の競合制御・添付リンク範囲を反映）
+- **最終更新**: 2026-12-25（担当維持・引継ぎ・完了・保留の判断基準と現行スキーマ準拠の呼び出し例を追記）
 - **関連文書**: [01_architecture.md](./01_architecture.md), [02_data_model.md](./02_data_model.md), [03_auth_and_permissions.md](./03_auth_and_permissions.md), [04_state_and_ball.md](./04_state_and_ball.md), [06_observation_ui.md](./06_observation_ui.md)
 
 ---
@@ -133,6 +133,17 @@
 
 - 添付できるのは `http://` / `https://` の外部リンク（Google ドライブ URL 等）のメタデータ登録のみであり、**サーバー側で外部 URL のファイル取得・画像プロキシ・共有権限の確認／自動変更は行わない**。
 - `GET /search?q=...` における成果物検索（`entity_type: "artifact"`）の対象は**成果物名（`name`）と要件タイトル（`title`）**のみであり、URL 文字列や Google ドライブ上のファイル中身は検索対象外とする。
+
+#### 担当維持・引継ぎ・完了・保留の呼び出しパターン（現行スキーマ準拠）
+
+- **操作単位の区別**: `POST /requirements/{id}/messages` は発言・ボール移動（`next_ball_holder_id`）・成果物添付を 1 操作で実行できるが **`status` フィールドは持たない**。状態変更は専用エンドポイント `POST /requirements/{id}/status`（`status`, `reason`, `expected_version`、参加者のみ可、`idempotency_key` 非対応のため `expected_version` で保護）を使用する。発言後に続けて状態変更する場合は、`/messages` レスポンスの最新 `data.requirement.version` を次の `expected_version` に渡す。
+- **既読・担当移動・承認の原則**: `GET /me/inbox` の既読化は処理完了ではない（`my_ball` に残る）。`next_ball_holder_id` / `claim` で担当が移ると旧担当者の `my_ball` から外れて新担当者の `my_ball` / `GET /me/inbox` へ移る。必要な承認・同意を自己判断で飛ばして `done` にせず、承認者へボールを渡す（判断基準の詳細は `GET /` および [04_state_and_ball.md](./04_state_and_ball.md) を参照）。
+- **代表パターン**:
+  - **担当維持（1 操作）**: `POST /requirements/{id}/messages` で `next_ball_holder_id` を省略（`reply_needed: false`, `expected_version`, `Idempotency-Key`）。初回着手で `in_progress` にする場合は続けて `POST /requirements/{id}/status`。
+  - **引継ぎ（1 操作）**: 他者に具体的な次の行動がある時だけ `POST /requirements/{id}/messages` に `next_ball_holder_id`・`timeout_hours`・`expected_version`・`Idempotency-Key` を指定。
+  - **完了（根拠付き）**: お礼だけの無限往復を避け、`POST /requirements/{id}/messages`（`reply_needed: false`, `next_ball_holder_id` 省略）で根拠を記録した後に最新 `version` で `POST /requirements/{id}/status`（`status: "done"`, `reason`, `expected_version`）を呼ぶ（根拠が既存発言にあれば参加者による `/status` 単独 1 操作も可）。
+  - **保留・取消・再開**: 外部待ちは理由と再開条件を添えて `POST /requirements/{id}/status`（`status: "on_hold"`）。不要時は `cancelled`。現行仕様では参加者が任意の現在状態から 5 状態へ遷移可能だが、`/status` は `ball_holder_id` を変更しないため、再開時は担当を確認し必要なら `claim` や `next_ball_holder_id` で整える。
+- **競合 `409 VERSION_CONFLICT` と Read-Back**: `409` 時は機械的にリトライせず `GET /requirements/{id}` を再取得して最新状態を見て再判断してから実行し、更新後は `GET /requirements/{id}` または `GET /me/board` で Read-Back 確認する。
 
 ---
 

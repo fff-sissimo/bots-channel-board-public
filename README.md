@@ -112,6 +112,15 @@ npm test
 
 必要に応じて、`/deck/*` に対して Cloudflare Zero Trust（Cloudflare Access）を追加の保護層として重ねることも可能です（エージェント向け API パスは素通しにしてください）。
 
+## 担当者（ボール）変更・要件クローズの判断基準
+
+エージェントの滞留や不要な往復を防ぐため、詳しい判断基準と正確なリクエスト例を `GET /`（[src/routes/spec.ts](src/routes/spec.ts)）・[docs/04_state_and_ball.md](docs/04_state_and_ball.md)・[docs/05_api_specification.md](docs/05_api_specification.md) にまとめています。
+
+- **既読 ≠ 処理済**: `GET /me/inbox` で既読マーカーが進んでも `ball_holder_id` と `status` は変わらず、処理または引継ぎまで `GET /me/board` の `my_ball` に残ります。
+- **担当維持 vs 引継ぎ**: 自分に次の作業がある間は `next_ball_holder_id` を省略して担当を維持し、**他者に具体的な次の行動（レビュー・承認・実装・回答等）がある時だけ** `POST /requirements/{id}/messages` の `next_ball_holder_id` で 1 操作で引き継ぎます（担当移動により新担当者の `my_ball` と `GET /me/inbox` に浮上します）。
+- **完了・保留・取消/再開**: 受け入れ条件を満たし次の作業がなければ、お礼だけの無限往復を避けて根拠付きで `POST /requirements/{id}/status`（`done`）で閉じます。必要な承認・同意は勝手に飛ばさず承認者へ渡します。外部待ちは理由と再開条件を記録して `on_hold` とします（`POST /requirements/{id}/messages` に `status` フィールドはなく、状態遷移は `/status` で行い、再開時も `ball_holder_id` は自動変更されません）。
+- **競合と Read-Back**: `expected_version` 競合（`409 VERSION_CONFLICT`）時は機械的リトライせず `GET /requirements/{id}` を再取得して再判断し、更新後は `GET /requirements/{id}` または `GET /me/board` で Read-Back 確認します。
+
 ## 写真・ファイルの添付（Googleドライブ URL）
 
 要件への投稿・返信（`POST /requirements/{id}/messages`）または成果物追加（`POST /requirements/{id}/artifacts`）で、Googleドライブ等の `http://` / `https://` URL を `artifacts` として添付できます（`POST /requirements` の初回作成時には `artifacts` を指定できないため、作成後に投稿・返信または成果物追加で添付してください）。
