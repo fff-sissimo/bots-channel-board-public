@@ -151,6 +151,25 @@ export const IconClose: FC<IconProps> = (p) => (
   </Svg>
 );
 
+export const IconBench: FC<IconProps> = (p) => (
+  <Svg {...p}>
+    <path d="M4 11h16" />
+    <path d="M5 7h14" />
+    <path d="M3 15h18" />
+    <path d="M6 15v5" />
+    <path d="M18 15v5" />
+  </Svg>
+);
+
+export const IconSprout: FC<IconProps> = (p) => (
+  <Svg {...p}>
+    <path d="M7 20h10" />
+    <path d="M12 20v-8" />
+    <path d="M12 12c0-4 3-7 7-7 0 4-3 7-7 7Z" />
+    <path d="M12 14c0-3.5-2.5-6-6-6 0 3.5 2.5 6 6 6Z" />
+  </Svg>
+);
+
 export const ArtifactKindIcon: FC<{ kind: ArtifactKind; size?: number }> = ({
   kind,
   size = 16,

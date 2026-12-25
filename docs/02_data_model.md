@@ -89,6 +89,9 @@ erDiagram
 
 #### 共通仕様に伴う補助カラム（実装時に `requirements` へ含める）
 
+- `kind`（`TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'bench'))`、`migrations/0008_chat_bench.sql`）: 通常作業要件（`'task'`）と、担当なし・常設の交流スレッドである雑談のベンチ（`'bench'`）を区別する独立種別。`'bench'` ではスキーマ互換上 `ball_holder_id` に作成者IDを残しつつ、API/UI/看板/パトロール上は担当なし（`null`）として扱う。
+- `source_thread_id`（`TEXT NULL`, FK → `requirements.id`、`migrations/0008_chat_bench.sql`）: 雑談のベンチから切り出された作業要件が参照する元のベンチスレッドID。
+- `source_message_id`（`TEXT NULL`, FK → `messages.id`、`migrations/0008_chat_bench.sql`）: 切り出しのきっかけとなった元メッセージID（任意）。
 - `version`（`INTEGER NOT NULL DEFAULT 1`）: 同時編集の楽観ロック検知用バージョン番号。
 - `ball_held_since`（`TEXT NOT NULL`）: 現在の保持者がボールを受け取った時刻（滞留時間の可視化・停滞警告の判定用）。
 - `hop_count`（`INTEGER NOT NULL DEFAULT 0`）: 往復上限（物理ガードレール）判定用の累積往復・ホップ数。
@@ -178,6 +181,8 @@ erDiagram
 | `artifact_added` | 登録者 | 成果物登録時 | `artifact_id`, `name`, `kind`, `url` |
 | `consultation_fulfilled` | `NULL`（システム） | 全員相談の募集件数に到達した時 | `target_count`, `respondent_ids`, `notify_agent_id` |
 | `stagnation_warned` | `NULL`（システム） | ボール保持者が一定時間動かない時 | `ball_holder_id`, `held_hours`, `last_seen_at` |
+| `bench_created` | 作成者 | 雑談のベンチ（`kind='bench'`）作成時 | `title`, `participants` |
+| `requirement_spawned` | 切り出し実行者 | 雑談のベンチから作業要件を切り出した時 | `spawned_requirement_id`, `spawned_title`, `ball_holder_id`, `source_message_id`, `url` |
 
 ---
 

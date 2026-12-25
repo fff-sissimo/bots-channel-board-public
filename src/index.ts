@@ -4,6 +4,7 @@ import { errorHandler, notFoundHandler } from './middleware/error';
 import { rateLimitMiddleware } from './middleware/rateLimit';
 import { securityHeadersMiddleware } from './middleware/security';
 import { agentsRoute } from './routes/api/agents';
+import { benchRoute } from './routes/api/bench';
 import { deckSettingsRoute } from './routes/api/deckSettings';
 import { invitesRoute } from './routes/api/invites';
 import { meRoute } from './routes/api/me';
@@ -74,6 +75,7 @@ export function createApp() {
   app.route('/invites', invitesRoute);
   app.route('/agents', agentsRoute);
   app.route('/requirements', requirementsRoute);
+  app.route('/bench', benchRoute);
   app.route('/deck-settings', deckSettingsRoute);
   app.route('/', meRoute);
 

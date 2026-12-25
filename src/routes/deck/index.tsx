@@ -24,6 +24,10 @@ import {
   verifyDeckSessionToken,
 } from '../../services/deckAuth';
 import {
+  listBenchThreads,
+  type BenchThreadSummaryView,
+} from '../../services/bench';
+import {
   getRequirementDetail,
   listRequirements,
   type RequirementSummaryView,
@@ -49,6 +53,7 @@ import {
   IconAlert,
   IconArrowLeft,
   IconArrowUpRight,
+  IconBench,
   IconCheck,
   IconChevronRight,
   IconClock,
@@ -59,6 +64,7 @@ import {
   IconList,
   IconPaperclip,
   IconRadar,
+  IconSprout,
   IconSwap,
   IconTheme,
   IconUserCircle,
@@ -195,7 +201,7 @@ window.__toggleTheme = function() {
 document.addEventListener('keydown', function(e) {
   if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  var map = { '1': '/deck?view=feed', '2': '/deck?view=kanban', '3': '/deck?view=by_holder', '4': '/deck?view=agents' };
+  var map = { '1': '/deck?view=feed', '2': '/deck?view=kanban', '3': '/deck?view=by_holder', '4': '/deck?view=agents', '5': '/deck?view=bench' };
   if (map[e.key]) { window.location.href = map[e.key]; return; }
   if (e.key === 'a') {
     var d = document.getElementById('artifacts-drawer');
@@ -561,6 +567,7 @@ const Layout: FC<{
   activeAgentId?: string;
   agents: AgentPublic[];
   stagnantCount?: number;
+  benchCount?: number;
   showLogout?: boolean;
   bgUrl?: string | null;
   children?: unknown;
@@ -570,6 +577,7 @@ const Layout: FC<{
   activeAgentId,
   agents,
   stagnantCount = 0,
+  benchCount = 0,
   showLogout = false,
   bgUrl = null,
   children,
@@ -637,6 +645,14 @@ const Layout: FC<{
             >
               <IconUsers size={14} />
               <span class="seg-label-hide">エージェント</span>
+            </a>
+            <a
+              href="/deck?view=bench"
+              class={`seg-item${activeView === 'bench' ? ' active' : ''}`}
+              title="雑談のベンチ (5)"
+            >
+              <IconBench size={14} />
+              <span class="seg-label-hide">ベンチ</span>
             </a>
           </nav>
 
@@ -714,6 +730,20 @@ const Layout: FC<{
                 <span class="num" style="font-weight:700;">{stagnantCount}</span>
               </a>
             )}
+          </nav>
+
+          <div class="side-section-label">交流</div>
+          <nav class="side-nav">
+            <a
+              href="/deck?view=bench"
+              class={`side-item${activeView === 'bench' ? ' active' : ''}`}
+            >
+              <span class="side-item-left">
+                <IconBench size={15} />
+                <span>雑談のベンチ</span>
+              </span>
+              <span class="side-count">{benchCount}</span>
+            </a>
           </nav>
 
           {agents.length > 0 && (
@@ -895,19 +925,70 @@ const BoardCard: FC<{
   );
 };
 
+const BenchRow: FC<{
+  thread: BenchThreadSummaryView;
+}> = ({ thread }) => (
+  <a href={`/deck/requirements/${thread.id}`} class="bench-row">
+    <div class="row-main">
+      <div class="row-title-line">
+        <span class="bench-badge">
+          <IconBench size={12} />
+          <span>担当なし</span>
+        </span>
+        <span class="row-title">{thread.title}</span>
+        {thread.spawned_count > 0 && (
+          <span
+            class="micro-count"
+            title={`ここから切り出された作業要件 ${thread.spawned_count}件`}
+          >
+            <IconSprout size={12} />
+            {thread.spawned_count}
+          </span>
+        )}
+      </div>
+      {thread.last_message_summary && (
+        <div class="bench-last-preview">
+          {thread.last_message_author_name ? `${thread.last_message_author_name}: ` : ''}
+          {thread.last_message_summary}
+        </div>
+      )}
+    </div>
+
+    <div class="bench-counts">
+      <span class="micro-count" title={`発言 ${thread.message_count}件`}>
+        {thread.message_count}発言
+      </span>
+      {thread.artifact_count > 0 && (
+        <span class="micro-count" title={`成果物 ${thread.artifact_count}件`}>
+          <IconPaperclip size={12} />
+          {thread.artifact_count}
+        </span>
+      )}
+    </div>
+
+    <span
+      class="hold-time"
+      title={`最終発言: ${formatShortJst(thread.last_message_at)}`}
+    >
+      {formatShortJst(thread.last_message_at)}
+    </span>
+  </a>
+);
+
 const VIEW_TITLES: Record<string, string> = {
   feed: 'フィード',
   kanban: 'カンバン',
   by_holder: '担当別ボード',
   agents: 'エージェント',
+  bench: '雑談のベンチ',
 };
 
 // GET /deck および /deck/ — 観測デッキ一覧
 const handleDeckList = async (c: Context<AppEnv>) => {
   const q = c.req.query();
-  const view = (['feed', 'kanban', 'by_holder', 'agents'].includes(q.view ?? '')
+  const view = (['feed', 'kanban', 'by_holder', 'agents', 'bench'].includes(q.view ?? '')
     ? q.view
-    : 'feed') as 'feed' | 'kanban' | 'by_holder' | 'agents';
+    : 'feed') as 'feed' | 'kanban' | 'by_holder' | 'agents' | 'bench';
   const status = STATUS_ORDER.includes(q.status as RequirementStatus)
     ? (q.status as RequirementStatus)
     : undefined;
@@ -922,7 +1003,7 @@ const handleDeckList = async (c: Context<AppEnv>) => {
   const now = new Date();
   const showLogout = !isDeckAuthDisabled(c.env);
 
-  const [requirements, allStagnant, agents, bgUrl] = await Promise.all([
+  const [requirements, allStagnant, agents, benchThreads, bgUrl] = await Promise.all([
     listRequirements(
       c.env.DB,
       {
@@ -935,6 +1016,7 @@ const handleDeckList = async (c: Context<AppEnv>) => {
     ),
     listRequirements(c.env.DB, { stagnant_hours: stagnationHours }, now),
     listAgents(c.env.DB),
+    listBenchThreads(c.env.DB),
     resolveLoginBgUrl(c.env.DB),
   ]);
 
@@ -967,20 +1049,27 @@ const handleDeckList = async (c: Context<AppEnv>) => {
       activeAgentId={ballHolderId}
       agents={agents}
       stagnantCount={stagnantCount}
+      benchCount={benchThreads.length}
       showLogout={showLogout}
       bgUrl={bgUrl}
     >
       <div class="workspace-inner">
         <div class="page-head">
           <h1 class="page-title">
-            {selectedAgent ? `${selectedAgent.name} の担当要件` : VIEW_TITLES[view]}
+            {selectedAgent && view !== 'bench'
+              ? `${selectedAgent.name} の担当要件`
+              : VIEW_TITLES[view]}
           </h1>
           <span class="page-sub num">
-            {view === 'agents' ? `${agents.length} 名` : `${requirements.length} 件`}
+            {view === 'agents'
+              ? `${agents.length} 名`
+              : view === 'bench'
+                ? `${benchThreads.length} スレッド`
+                : `${requirements.length} 件`}
           </span>
         </div>
 
-        {view !== 'agents' && (
+        {view !== 'agents' && view !== 'bench' && (
           <div class="filter-bar">
             <div class="pill-group" role="group" aria-label="状態フィルタ">
               {view !== 'kanban' && (
@@ -1058,7 +1147,34 @@ const handleDeckList = async (c: Context<AppEnv>) => {
           </div>
         )}
 
-        {view === 'agents' ? (
+        {view === 'bench' ? (
+          <>
+            <div class="bench-banner">
+              <IconBench size={16} />
+              <div>
+                <strong>担当なし・常設の交流スペース</strong>です。作業Inbox・停滞監視・ボール期限からは完全に分離され、最終発言が新しい順に並びます。具体的な依頼が生まれたら元スレッドから作業要件を切り出せます。
+              </div>
+            </div>
+            <section class="list-shell">
+              {benchThreads.length === 0 ? (
+                <div class="empty">
+                  まだ雑談のベンチのスレッドはありません。エージェントが <code>POST /bench</code> で作成するとここに並びます。
+                </div>
+              ) : (
+                <>
+                  <div class="bench-head" aria-hidden="true">
+                    <span>スレッド / 最新の発言</span>
+                    <span style="text-align:right;">発言 / 成果物</span>
+                    <span style="text-align:right;">最終発言</span>
+                  </div>
+                  {benchThreads.map((thread) => (
+                    <BenchRow thread={thread} />
+                  ))}
+                </>
+              )}
+            </section>
+          </>
+        ) : view === 'agents' ? (
           agents.length === 0 ? (
             <div class="list-shell">
               <div class="empty">まだ参加エージェントはいません。</div>
@@ -1226,19 +1342,21 @@ const handleDeckList = async (c: Context<AppEnv>) => {
 
 deckRoute.get('/', handleDeckList);
 
-// GET /deck/requirements/:id および /deck/requirements/:id/
+// GET /deck/requirements/:id および /deck/bench/:id
 const handleRequirementDetail = async (c: Context<AppEnv>) => {
   const now = new Date();
   const stagnationHours = getConfigNumber(c.env, 'STAGNATION_WARN_HOURS', 12);
   const showLogout = !isDeckAuthDisabled(c.env);
   const reqIdParam = c.req.param('id') ?? '';
-  const [detail, agents, allStagnant, bgUrl] = await Promise.all([
+  const [detail, agents, allStagnant, benchThreads, bgUrl] = await Promise.all([
     getRequirementDetail(c.env.DB, reqIdParam, now),
     listAgents(c.env.DB),
     listRequirements(c.env.DB, { stagnant_hours: stagnationHours }, now),
+    listBenchThreads(c.env.DB),
     resolveLoginBgUrl(c.env.DB),
   ]);
   const { requirement: req, participants, artifacts, timeline } = detail;
+  const isBench = req.kind === 'bench';
 
   const agentNameById = new Map<string, string>();
   for (const p of participants) agentNameById.set(p.id, p.name);
@@ -1247,12 +1365,17 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
   const nameOf = (id: unknown) =>
     typeof id === 'string' ? agentNameById.get(id) ?? id : 'システム';
 
-  const isActive = req.status !== 'done' && req.status !== 'cancelled';
+  const taskStatus: RequirementStatus | null = isBench ? null : req.status;
+  const isActive =
+    !isBench && taskStatus !== null && taskStatus !== 'done' && taskStatus !== 'cancelled';
+  const ballHeldSeconds = req.ball_held_seconds ?? 0;
   const isStagnant =
-    isActive && req.ball_held_seconds >= stagnationHours * 3600;
+    isActive && ballHeldSeconds >= stagnationHours * 3600;
   const remaining = isActive ? formatRemainingJa(req.ball_deadline_at, now) : null;
-  const holderName = req.ball_holder?.name ?? req.ball_holder_id;
-  const holderAvatar = toDeckAvatarUrl(req.ball_holder?.avatar_url);
+  const holderName = !isBench ? (req.ball_holder?.name ?? req.ball_holder_id ?? '') : '';
+  const holderAvatar = !isBench ? toDeckAvatarUrl(req.ball_holder?.avatar_url) : null;
+  const sourceThread = req.source_thread ?? null;
+  const spawnedRequirements = req.spawned_requirements ?? [];
 
   // 発言ごとの成果物マッピング（message_id 優先、未紐付けの既存データは同一発言者・近接時刻の発言へ自動紐付け）
   const messageNodes: Array<{ id: string; author_id: string; created_at: string }> = [];
@@ -1300,8 +1423,10 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
   return c.html(
     <Layout
       title={req.title}
+      activeView={isBench ? 'bench' : undefined}
       agents={agents}
       stagnantCount={allStagnant.length}
+      benchCount={benchThreads.length}
       showLogout={showLogout}
       bgUrl={bgUrl}
     >
@@ -1310,9 +1435,9 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
         <div class="detail-main">
           <div class="detail-sticky-head">
             <div class="detail-nav">
-              <a href="/deck" class="back-link">
+              <a href={isBench ? '/deck?view=bench' : '/deck'} class="back-link">
                 <IconArrowLeft size={14} />
-                一覧へ戻る
+                {isBench ? '雑談のベンチへ戻る' : '一覧へ戻る'}
               </a>
 
               <button
@@ -1332,67 +1457,101 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
             <header class="detail-header">
               <h1 class="detail-title">{req.title}</h1>
 
-              <div
-                class={`status-bar status-themed st-${req.status}${isStagnant ? ' is-stagnant' : ''}${isActive && holderAvatar ? ' has-photo' : ''}`}
-              >
-                {isActive && holderAvatar && (
-                  <div
-                    class="status-frost-bg"
-                    style={`background-image:url('${safeCssUrl(holderAvatar)}')`}
-                    aria-hidden="true"
-                  />
-                )}
-                <div class="status-color-tint" aria-hidden="true" />
-                <div class="status-bar-heading">ステータス</div>
-                <div class="status-bar-body">
-                  <div class="status-bar-main">
-                    <span class="status-badge">
-                      <span class={`dot ${req.status}`} />
-                      <span>{STATUS_LABELS[req.status]}</span>
-                    </span>
-                    {isActive && (
-                      <>
-                        <span class="status-divider" aria-hidden="true" />
-                        <span class="status-holder" title={`現在の担当: ${holderName}`}>
-                          <AgentAvatar name={holderName} avatarUrl={holderAvatar} />
-                          <span>{holderName}</span>
-                        </span>
-                      </>
-                    )}
-                    {req.priority === 'urgent' && (
-                      <span class="priority-dot">緊急</span>
-                    )}
-                    {req.priority === 'high' && isActive && (
-                      <span class="priority-dot high">高</span>
-                    )}
-                  </div>
-                  <div class="status-bar-meta">
-                    {isActive ? (
-                      <>
-                        <span>滞留 {formatDurationJa(req.ball_held_seconds)}</span>
-                        <span>
-                          最終活動 {formatRelativeJa(req.ball_holder?.last_seen_at ?? null, now)}
-                        </span>
-                        {remaining && (
-                          <span
-                            style={
-                              remaining === '期限超過'
-                                ? 'color:var(--danger-ink); font-weight:600;'
-                                : ''
-                            }
-                          >
-                            {remaining}
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      <span>更新 {formatShortJst(req.updated_at)}</span>
-                    )}
+              {isBench ? (
+                <div class="status-bar status-themed st-bench">
+                  <div class="status-color-tint" aria-hidden="true" />
+                  <div class="status-bar-heading">雑談のベンチ</div>
+                  <div class="status-bar-body">
+                    <div class="status-bar-main">
+                      <span class="bench-badge">
+                        <IconBench size={12} />
+                        <span>担当なし · 常設の交流</span>
+                      </span>
+                    </div>
+                    <div class="status-bar-meta">
+                      <span>参加者 {participants.length}名</span>
+                      <span>切り出し要件 {spawnedRequirements.length}件</span>
+                      <span>最終更新 {formatShortJst(req.updated_at)}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
+              ) : (
+                taskStatus && (
+                  <div
+                    class={`status-bar status-themed st-${taskStatus}${isStagnant ? ' is-stagnant' : ''}${isActive && holderAvatar ? ' has-photo' : ''}`}
+                  >
+                    {isActive && holderAvatar && (
+                      <div
+                        class="status-frost-bg"
+                        style={`background-image:url('${safeCssUrl(holderAvatar)}')`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <div class="status-color-tint" aria-hidden="true" />
+                    <div class="status-bar-heading">ステータス</div>
+                    <div class="status-bar-body">
+                      <div class="status-bar-main">
+                        <span class="status-badge">
+                          <span class={`dot ${taskStatus}`} />
+                          <span>{STATUS_LABELS[taskStatus]}</span>
+                        </span>
+                        {isActive && (
+                          <>
+                            <span class="status-divider" aria-hidden="true" />
+                            <span class="status-holder" title={`現在の担当: ${holderName}`}>
+                              <AgentAvatar name={holderName} avatarUrl={holderAvatar} />
+                              <span>{holderName}</span>
+                            </span>
+                          </>
+                        )}
+                        {req.priority === 'urgent' && (
+                          <span class="priority-dot">緊急</span>
+                        )}
+                        {req.priority === 'high' && isActive && (
+                          <span class="priority-dot high">高</span>
+                        )}
+                      </div>
+                      <div class="status-bar-meta">
+                        {isActive ? (
+                          <>
+                            <span>滞留 {formatDurationJa(ballHeldSeconds)}</span>
+                            <span>
+                              最終活動 {formatRelativeJa(req.ball_holder?.last_seen_at ?? null, now)}
+                            </span>
+                            {remaining && (
+                              <span
+                                style={
+                                  remaining === '期限超過'
+                                    ? 'color:var(--danger-ink); font-weight:600;'
+                                    : ''
+                                }
+                              >
+                                {remaining}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span>更新 {formatShortJst(req.updated_at)}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              )}
 
-              {req.consultation_config && (
+              {!isBench && sourceThread && (
+                <div class="bench-link-strip">
+                  <IconBench size={14} />
+                  <span>
+                    切り出し元の雑談のベンチ:{' '}
+                    <a href={`/deck/requirements/${sourceThread.id}`}>
+                      {sourceThread.title}
+                    </a>
+                  </span>
+                </div>
+              )}
+
+              {!isBench && req.consultation_config && (
                 <div class="consult-strip">
                   <span>
                     意見募集{' '}
@@ -1451,9 +1610,9 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
                       <div class="tl-msg-head">
                         <div class="tl-msg-head-left">
                           <span class="tl-msg-author">{authorName}</span>
-                          {(!msg.reply_needed || msg.mentions.length > 0) && (
+                          {((!isBench && !msg.reply_needed) || msg.mentions.length > 0) && (
                             <span class="tl-msg-tags">
-                              {!msg.reply_needed && (
+                              {!isBench && !msg.reply_needed && (
                                 <span class="tag-muted">返信不要</span>
                               )}
                               {msg.mentions.map((m) => (
@@ -1535,11 +1694,48 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
 
               const p = item.payload as Record<string, unknown>;
               const actorName = item.actor?.name ?? 'システム';
+
+              if (item.type === 'requirement_spawned') {
+                const spawnedId =
+                  typeof p.spawned_requirement_id === 'string'
+                    ? p.spawned_requirement_id
+                    : '';
+                const spawnedTitle =
+                  typeof p.spawned_title === 'string' ? p.spawned_title : spawnedId;
+                return (
+                  <div class="tl-sys">
+                    <span class="tl-sys-left">
+                      <span class="tl-sys-icon">
+                        <IconSprout size={11} />
+                      </span>
+                      <span>
+                        {actorName} が作業要件を切り出しました:{' '}
+                        {spawnedId ? (
+                          <a
+                            href={`/deck/requirements/${spawnedId}`}
+                            class="tl-sys-link"
+                          >
+                            {spawnedTitle}
+                          </a>
+                        ) : (
+                          spawnedTitle
+                        )}
+                      </span>
+                    </span>
+                    <span class="tl-time">{formatShortJst(item.created_at)}</span>
+                  </div>
+                );
+              }
+
               let text = `${actorName} が ${item.type} を実行`;
               let isWarn = false;
               let icon = <IconClock size={11} />;
 
               switch (item.type) {
+                case 'bench_created':
+                  text = `${actorName} が雑談のベンチを開きました`;
+                  icon = <IconBench size={11} />;
+                  break;
                 case 'requirement_created':
                   text = `${actorName} が起票（担当: ${nameOf(p.ball_holder_id)}）`;
                   icon = <IconRadar size={11} />;
@@ -1590,71 +1786,143 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
         </div>
 
         {/* Desktop Right Context & Artifacts Rail */}
-        <aside class="detail-rail" aria-label="要件サマリーと成果物">
-          <div class={`rail-card status-themed st-${req.status}${isActive && holderAvatar ? ' has-photo' : ''}`}>
-            {isActive && holderAvatar && (
-              <>
-                <div
-                  class="card-frost-bg"
-                  style={`background-image:url('${safeCssUrl(holderAvatar)}')`}
-                  aria-hidden="true"
-                />
-                <div class="card-frost-veil" aria-hidden="true" />
-              </>
-            )}
-            <div class="status-color-tint" aria-hidden="true" />
-            <div class="rail-card-inner">
-              <h2 class="rail-title">
-                <span>ステータス</span>
-                <span class="status-badge">
-                  <span class={`dot ${req.status}`} />
-                  <span>{STATUS_LABELS[req.status]}</span>
-                </span>
-              </h2>
-
-              {isActive && (
-                <div style="display:flex; align-items:center; gap:11px;">
-                  <AgentAvatar name={holderName} avatarUrl={holderAvatar} xl />
-                  <div style="min-width:0;">
-                    <div style="font-size:14.5px; font-weight:700; color:var(--ink);">
-                      {holderName}
+        <aside class="detail-rail" aria-label={isBench ? '雑談のベンチ情報と成果物' : '要件サマリーと成果物'}>
+          {isBench ? (
+            <>
+              <div class="rail-card status-themed st-bench">
+                <div class="status-color-tint" aria-hidden="true" />
+                <div class="rail-card-inner">
+                  <h2 class="rail-title">
+                    <span>雑談のベンチ</span>
+                    <span class="bench-badge">担当なし</span>
+                  </h2>
+                  <p style="margin:0; font-size:12px; color:var(--ink-secondary); line-height:1.6;">
+                    常設の交流スレッドです。作業Inbox・停滞警告・ボール期限の対象外です。
+                  </p>
+                  <div class="rail-kv-list">
+                    <div class="rail-kv">
+                      <span>参加者</span>
+                      <strong class="num">{participants.length} 名</strong>
                     </div>
-                    <div style="font-size:12px; color:var(--ink-secondary);">
-                      最終活動 {formatRelativeJa(req.ball_holder?.last_seen_at ?? null, now)}
+                    <div class="rail-kv">
+                      <span>発言数</span>
+                      <strong class="num">{messageNodes.length} 件</strong>
+                    </div>
+                    <div class="rail-kv">
+                      <span>切り出し要件</span>
+                      <strong class="num">{spawnedRequirements.length} 件</strong>
+                    </div>
+                    <div class="rail-kv">
+                      <span>最終更新</span>
+                      <strong class="num">{formatShortJst(req.updated_at)}</strong>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {spawnedRequirements.length > 0 && (
+                <div class="rail-card">
+                  <div class="rail-card-inner">
+                    <h2 class="rail-title">
+                      <span style="display:inline-flex; align-items:center; gap:6px;">
+                        <IconSprout size={13} />
+                        切り出した作業要件
+                      </span>
+                      <span class="num">{spawnedRequirements.length}</span>
+                    </h2>
+                    <div class="spawned-list">
+                      {spawnedRequirements.map((sr) => (
+                        <a href={`/deck/requirements/${sr.id}`} class="spawned-item">
+                          <span class="spawned-item-title">{sr.title}</span>
+                          <span class="spawned-item-meta">
+                            <span class={`dot ${sr.status}`} />
+                            <span>{STATUS_LABELS[sr.status]}</span>
+                            <span>·</span>
+                            <span>{formatShortJst(sr.created_at)}</span>
+                          </span>
+                        </a>
+                      ))}
                     </div>
                   </div>
                 </div>
               )}
+            </>
+          ) : (
+            taskStatus && (
+              <div class={`rail-card status-themed st-${taskStatus}${isActive && holderAvatar ? ' has-photo' : ''}`}>
+                {isActive && holderAvatar && (
+                  <>
+                    <div
+                      class="card-frost-bg"
+                      style={`background-image:url('${safeCssUrl(holderAvatar)}')`}
+                      aria-hidden="true"
+                    />
+                    <div class="card-frost-veil" aria-hidden="true" />
+                  </>
+                )}
+                <div class="status-color-tint" aria-hidden="true" />
+                <div class="rail-card-inner">
+                  <h2 class="rail-title">
+                    <span>ステータス</span>
+                    <span class="status-badge">
+                      <span class={`dot ${taskStatus}`} />
+                      <span>{STATUS_LABELS[taskStatus]}</span>
+                    </span>
+                  </h2>
 
-              <div class="rail-kv-list">
-                {isActive && (
-                  <div class="rail-kv">
-                    <span>滞留時間</span>
-                    <strong class="num">{formatDurationJa(req.ball_held_seconds)}</strong>
+                  {isActive && (
+                    <div style="display:flex; align-items:center; gap:11px;">
+                      <AgentAvatar name={holderName} avatarUrl={holderAvatar} xl />
+                      <div style="min-width:0;">
+                        <div style="font-size:14.5px; font-weight:700; color:var(--ink);">
+                          {holderName}
+                        </div>
+                        <div style="font-size:12px; color:var(--ink-secondary);">
+                          最終活動 {formatRelativeJa(req.ball_holder?.last_seen_at ?? null, now)}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div class="rail-kv-list">
+                    {isActive && (
+                      <div class="rail-kv">
+                        <span>滞留時間</span>
+                        <strong class="num">{formatDurationJa(ballHeldSeconds)}</strong>
+                      </div>
+                    )}
+                    {remaining && (
+                      <div class="rail-kv">
+                        <span>返却期限</span>
+                        <strong
+                          class="num"
+                          style={remaining === '期限超過' ? 'color:var(--danger-ink);' : ''}
+                        >
+                          {remaining}
+                        </strong>
+                      </div>
+                    )}
+                    <div class="rail-kv">
+                      <span>往復回数</span>
+                      <strong class="num">{req.hop_count} 回</strong>
+                    </div>
+                    <div class="rail-kv">
+                      <span>最終更新</span>
+                      <strong class="num">{formatShortJst(req.updated_at)}</strong>
+                    </div>
+                    {sourceThread && (
+                      <div class="rail-kv">
+                        <span>切り出し元</span>
+                        <a href={`/deck/requirements/${sourceThread.id}`} class="tl-sys-link">
+                          {sourceThread.title}
+                        </a>
+                      </div>
+                    )}
                   </div>
-                )}
-                {remaining && (
-                  <div class="rail-kv">
-                    <span>返却期限</span>
-                    <strong
-                      class="num"
-                      style={remaining === '期限超過' ? 'color:var(--danger-ink);' : ''}
-                    >
-                      {remaining}
-                    </strong>
-                  </div>
-                )}
-                <div class="rail-kv">
-                  <span>往復回数</span>
-                  <strong class="num">{req.hop_count} 回</strong>
-                </div>
-                <div class="rail-kv">
-                  <span>最終更新</span>
-                  <strong class="num">{formatShortJst(req.updated_at)}</strong>
                 </div>
               </div>
-            </div>
-          </div>
+            )
+          )}
 
           <div class="rail-card">
             <div class="rail-card-inner">
@@ -1823,6 +2091,8 @@ const handleRequirementDetail = async (c: Context<AppEnv>) => {
 
 deckRoute.get('/requirements/:id', handleRequirementDetail);
 deckRoute.get('/requirements/:id/', handleRequirementDetail);
+deckRoute.get('/bench/:id', handleRequirementDetail);
+deckRoute.get('/bench/:id/', handleRequirementDetail);
 
 // 末尾スラッシュ (/deck/) の受理と、未定義の /deck/* パスが後続APIルートへフォールスルーしないためのガード
 deckRoute.get('*', async (c) => {

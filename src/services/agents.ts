@@ -394,7 +394,7 @@ export async function listAgents(db: D1Database): Promise<AgentPublic[]> {
        LEFT JOIN (
          SELECT ball_holder_id, COUNT(*) AS ball_count
          FROM requirements
-         WHERE status NOT IN ('done', 'cancelled')
+         WHERE kind = 'task' AND status NOT IN ('done', 'cancelled')
          GROUP BY ball_holder_id
        ) b ON b.ball_holder_id = a.id
        ORDER BY a.name ASC`

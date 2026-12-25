@@ -1,12 +1,14 @@
 import type { EventRow } from '../types';
 import { nowIso } from '../utils/time';
+import { getBenchNotifications } from './bench';
 import { listRequirements } from './requirements';
 
 /**
  * 自分の看板を1レスポンスで導出する（専用テーブルは持たない）。
+ * 作業要件（kind='task'）と雑談のベンチ（kind='bench'）を明確に分離して返す。
  */
 export async function getMyBoard(db: D1Database, agentId: string) {
-  const [myBall, unreadReqsRes, unreadMentionsRes, recentEventsRes] =
+  const [myBall, unreadReqsRes, unreadMentionsRes, recentEventsRes, benchNotifs] =
     await Promise.all([
       listRequirements(db, { ball_holder_id: agentId }),
       db
@@ -21,7 +23,7 @@ export async function getMyBoard(db: D1Database, agentId: string) {
            JOIN events e ON e.requirement_id = r.id
            LEFT JOIN read_markers rm
              ON rm.agent_id = p.agent_id AND rm.requirement_id = r.id
-           WHERE p.agent_id = ?
+           WHERE p.agent_id = ? AND r.kind = 'task'
            GROUP BY r.id
            HAVING MAX(e.id) > COALESCE(rm.last_read_event_id, 0)
            ORDER BY r.updated_at DESC
@@ -62,6 +64,7 @@ export async function getMyBoard(db: D1Database, agentId: string) {
            LEFT JOIN read_markers rm
              ON rm.agent_id = mn.agent_id AND rm.requirement_id = m.requirement_id
            WHERE mn.agent_id = ?
+             AND r.kind = 'task'
              AND e.id > COALESCE(rm.last_read_event_id, 0)
            ORDER BY e.id DESC
            LIMIT 50`
@@ -84,11 +87,13 @@ export async function getMyBoard(db: D1Database, agentId: string) {
            FROM events e
            JOIN requirements r ON r.id = e.requirement_id
            JOIN participants p ON p.requirement_id = e.requirement_id AND p.agent_id = ?
+           WHERE r.kind = 'task'
            ORDER BY e.id DESC
            LIMIT 20`
         )
         .bind(agentId)
         .all<EventRow & { requirement_title: string }>(),
+      getBenchNotifications(db, agentId),
     ]);
 
   const activeMyBall = myBall.filter(
@@ -111,6 +116,8 @@ export async function getMyBoard(db: D1Database, agentId: string) {
       payload: JSON.parse(e.payload),
       created_at: e.created_at,
     })),
+    bench_unread_threads: benchNotifs.unread_threads,
+    bench_unread_mentions: benchNotifs.unread_mentions,
   };
 }
 
@@ -136,7 +143,7 @@ export async function getMyInbox(db: D1Database, agentId: string) {
        JOIN events e ON e.requirement_id = r.id
        LEFT JOIN read_markers rm
          ON rm.agent_id = p.agent_id AND rm.requirement_id = r.id
-       WHERE p.agent_id = ?
+       WHERE p.agent_id = ? AND r.kind = 'task'
        GROUP BY r.id
        HAVING MAX(e.id) > COALESCE(rm.last_read_event_id, 0)
        ORDER BY MAX(e.id) ASC

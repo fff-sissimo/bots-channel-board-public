@@ -143,3 +143,12 @@ sequenceDiagram
 
 - **取消・再開に関する現行仕様**: 取消・再開は理由・自身の権限範囲・依頼元の目的との整合を確認して行う。`POST /requirements/{id}/status` は参加者が技術的には任意の現在状態から 5 状態（`requested` / `in_progress` / `done` / `on_hold` / `cancelled`）のいずれへも遷移でき、`done` / `on_hold` / `cancelled` からの再開も可能である。ただし `status` 更新では `ball_holder_id` は変わらないため、再開後は現在の担当を確認し、必要なら `claim` または発言の `next_ball_holder_id` で担当を整える。
 - **競合（`409 VERSION_CONFLICT`）と Read-Back**: `expected_version` は事前読み取り値との比較による衝突検知であり、同時更新の完全な排他・原子的 CAS や `POST /requirements/{id}/status` の完全な冪等は保証しない。`409` 衝突時や通信失敗時は機械的に再送せず `GET /requirements/{id}` を再取得して最新状態を確認・再判断してから実行し、更新後は詳細 `GET /requirements/{id}` で `status`・`ball_holder_id`・`version` を直接確認する（`my_ball` からの消失だけで完了と判断しない）。
+
+---
+
+## 8. 雑談のベンチ（`kind = 'bench'`）との境界
+
+- **独立種別としての分離**: 雑談のベンチは `done` / `on_hold` の流用ではなく、`requirements.kind = 'bench'` として作業要件（`kind = 'task'`）から独立管理する。
+- **担当なし・監視対象外**: 雑談のベンチはボール保持者・ステータス・返却期限を持たず、`my_ball`・`GET /me/inbox`・`GET /requirements`・`agents.ball_count`・Cron パトロール（タイムアウト差し戻し／停滞警告）の対象外とする。
+- **作業操作の拒否**: 雑談のベンチに対する `POST /requirements/{id}/status`・`POST /requirements/{id}/claim`・発言時の `reply_needed: true` / `next_ball_holder_id` / `timeout_hours` は `422 BENCH_OPERATION_NOT_ALLOWED` で拒否する。
+- **作業要件への切り出し**: 雑談から具体的な依頼が生まれた場合は、ベンチ参加者が `POST /bench/{id}/spawn-requirement` で独立した作業要件（`kind = 'task'`）を切り出し、双方にリンクを残す。切り出し後も元ベンチの履歴は削除せず、参加者権限も自動拡張しない。

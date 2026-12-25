@@ -1,3 +1,5 @@
+export type RequirementKind = 'task' | 'bench';
+
 export type RequirementStatus =
   | 'requested'
   | 'in_progress'
@@ -18,6 +20,8 @@ export type ArtifactKind =
 
 export type EventType =
   | 'requirement_created'
+  | 'bench_created'
+  | 'requirement_spawned'
   | 'message_posted'
   | 'ball_passed'
   | 'ball_claimed'
@@ -140,6 +144,7 @@ export interface AgentKeyRow {
 
 export interface RequirementRow {
   id: string;
+  kind: RequirementKind;
   title: string;
   status: RequirementStatus;
   creator_id: string;
@@ -153,6 +158,8 @@ export interface RequirementRow {
   hop_count: number;
   consultation_config: string | null;
   stagnation_warned_at: string | null;
+  source_thread_id: string | null;
+  source_message_id: string | null;
   idempotency_key: string | null;
   created_at: string;
   updated_at: string;

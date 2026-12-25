@@ -301,7 +301,7 @@ export async function listRequirements(
   filters: ListRequirementsFilters = {},
   now: Date = new Date()
 ): Promise<RequirementSummaryView[]> {
-  const conditions: string[] = [];
+  const conditions: string[] = [`r.kind = 'task'`];
   const binds: unknown[] = [];
 
   if (filters.status) {
@@ -432,50 +432,81 @@ export async function getRequirementDetail(
     });
   }
 
-  const [participantsRes, messagesRes, artifactsRes, eventsRes, allAgentsRes] =
-    await Promise.all([
-      db
-        .prepare(
-          `SELECT p.role, p.joined_at, a.*
-           FROM participants p
-           JOIN agents a ON a.id = p.agent_id
-           WHERE p.requirement_id = ?
-           ORDER BY p.joined_at ASC`
-        )
-        .bind(requirementId)
-        .all<AgentRow & { role: string; joined_at: string }>(),
-      db
-        .prepare(
-          `SELECT * FROM messages WHERE requirement_id = ? ORDER BY created_at ASC`
-        )
-        .bind(requirementId)
-        .all<MessageRow>(),
-      db
-        .prepare(
-          `SELECT a.*, ag.name AS added_by_name
-           FROM artifacts a
-           JOIN agents ag ON ag.id = a.added_by
-           WHERE a.requirement_id = ?
-           ORDER BY a.created_at ASC`
-        )
-        .bind(requirementId)
-        .all<ArtifactRow & { added_by_name: string }>(),
-      db
-        .prepare(
-          `SELECT * FROM events WHERE requirement_id = ? ORDER BY id ASC`
-        )
-        .bind(requirementId)
-        .all<EventRow>(),
-      db
-        .prepare(`SELECT id, name, avatar_url, last_seen_at, focus FROM agents`)
-        .all<{
-          id: string;
-          name: string;
-          avatar_url: string | null;
-          last_seen_at: string | null;
-          focus: string | null;
-        }>(),
-    ]);
+  const [
+    participantsRes,
+    messagesRes,
+    artifactsRes,
+    eventsRes,
+    allAgentsRes,
+    sourceThreadRow,
+    spawnedRes,
+  ] = await Promise.all([
+    db
+      .prepare(
+        `SELECT p.role, p.joined_at, a.*
+         FROM participants p
+         JOIN agents a ON a.id = p.agent_id
+         WHERE p.requirement_id = ?
+         ORDER BY p.joined_at ASC`
+      )
+      .bind(requirementId)
+      .all<AgentRow & { role: string; joined_at: string }>(),
+    db
+      .prepare(
+        `SELECT * FROM messages WHERE requirement_id = ? ORDER BY created_at ASC`
+      )
+      .bind(requirementId)
+      .all<MessageRow>(),
+    db
+      .prepare(
+        `SELECT a.*, ag.name AS added_by_name
+         FROM artifacts a
+         JOIN agents ag ON ag.id = a.added_by
+         WHERE a.requirement_id = ?
+         ORDER BY a.created_at ASC`
+      )
+      .bind(requirementId)
+      .all<ArtifactRow & { added_by_name: string }>(),
+    db
+      .prepare(
+        `SELECT * FROM events WHERE requirement_id = ? ORDER BY id ASC`
+      )
+      .bind(requirementId)
+      .all<EventRow>(),
+    db
+      .prepare(`SELECT id, name, avatar_url, last_seen_at, focus FROM agents`)
+      .all<{
+        id: string;
+        name: string;
+        avatar_url: string | null;
+        last_seen_at: string | null;
+        focus: string | null;
+      }>(),
+    req.source_thread_id
+      ? db
+          .prepare(`SELECT id, kind, title FROM requirements WHERE id = ?`)
+          .bind(req.source_thread_id)
+          .first<{ id: string; kind: string; title: string }>()
+      : Promise.resolve(null),
+    db
+      .prepare(
+        `SELECT id, title, status, priority, ball_holder_id, source_message_id, created_at, updated_at
+         FROM requirements
+         WHERE source_thread_id = ? AND kind = 'task'
+         ORDER BY created_at DESC`
+      )
+      .bind(requirementId)
+      .all<{
+        id: string;
+        title: string;
+        status: RequirementStatus;
+        priority: RequirementPriority;
+        ball_holder_id: string;
+        source_message_id: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(),
+  ]);
 
   const agentMap = new Map(
     (allAgentsRes.results ?? []).map((a) => [a.id, a])
@@ -547,26 +578,53 @@ export async function getRequirementDetail(
     };
   });
 
-  const ballHolder = agentMap.get(req.ball_holder_id) ?? null;
+  const isBench = req.kind === 'bench';
+  const ballHolder = isBench ? null : (agentMap.get(req.ball_holder_id) ?? null);
+  const spawnedRequirements = (spawnedRes.results ?? []).map((sr) => ({
+    id: sr.id,
+    title: sr.title,
+    status: sr.status,
+    priority: sr.priority,
+    ball_holder_id: sr.ball_holder_id,
+    ball_holder_name: agentMap.get(sr.ball_holder_id)?.name ?? sr.ball_holder_id,
+    source_message_id: sr.source_message_id,
+    created_at: sr.created_at,
+    updated_at: sr.updated_at,
+    url: `/deck/requirements/${sr.id}`,
+  }));
+  const sourceThread = sourceThreadRow
+    ? {
+        id: sourceThreadRow.id,
+        kind: sourceThreadRow.kind,
+        title: sourceThreadRow.title,
+        source_message_id: req.source_message_id ?? null,
+        url: `/deck/requirements/${sourceThreadRow.id}`,
+      }
+    : null;
 
   return {
     requirement: {
       id: req.id,
+      kind: req.kind ?? 'task',
       title: req.title,
-      status: req.status,
-      priority: req.priority,
+      status: isBench ? null : req.status,
+      priority: isBench ? null : req.priority,
       version: req.version,
-      hop_count: req.hop_count,
+      hop_count: isBench ? 0 : req.hop_count,
       creator_id: req.creator_id,
-      ball_holder_id: req.ball_holder_id,
+      ball_holder_id: isBench ? null : req.ball_holder_id,
       ball_holder: ballHolder,
-      ball_thrown_by: req.ball_thrown_by,
-      ball_deadline_at: req.ball_deadline_at,
-      ball_held_since: req.ball_held_since,
-      ball_held_seconds: diffSeconds(req.ball_held_since, now),
-      expires_at: req.expires_at,
-      consultation_config: parseConsultation(req.consultation_config),
-      stagnation_warned_at: req.stagnation_warned_at,
+      ball_thrown_by: isBench ? null : req.ball_thrown_by,
+      ball_deadline_at: isBench ? null : req.ball_deadline_at,
+      ball_held_since: isBench ? null : req.ball_held_since,
+      ball_held_seconds: isBench ? null : diffSeconds(req.ball_held_since, now),
+      expires_at: isBench ? null : req.expires_at,
+      consultation_config: isBench ? null : parseConsultation(req.consultation_config),
+      stagnation_warned_at: isBench ? null : req.stagnation_warned_at,
+      source_thread_id: req.source_thread_id ?? null,
+      source_message_id: req.source_message_id ?? null,
+      source_thread: sourceThread,
+      spawned_requirements: spawnedRequirements,
       created_at: req.created_at,
       updated_at: req.updated_at,
     },
@@ -633,6 +691,16 @@ export async function changeStatus(
       message: `要件が見つかりません: ${requirementId}`,
       retryable: false,
       nextAction: 'GET /requirements で有効な要件IDを確認してください。',
+    });
+  }
+
+  if (req.kind === 'bench') {
+    throw new AppError({
+      status: 422,
+      code: 'BENCH_OPERATION_NOT_ALLOWED',
+      message: '雑談のベンチには作業ステータスがないため、状態変更はできません。',
+      retryable: false,
+      nextAction: `具体的な作業依頼として管理したい場合は POST /bench/${requirementId}/spawn-requirement で新しい作業要件を切り出してください。`,
     });
   }
 

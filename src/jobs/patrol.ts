@@ -26,7 +26,8 @@ export async function runPatrol(
   const timedOutRes = await db
     .prepare(
       `SELECT * FROM requirements
-       WHERE status NOT IN ('done', 'cancelled')
+       WHERE kind = 'task'
+         AND status NOT IN ('done', 'cancelled')
          AND ball_deadline_at IS NOT NULL
          AND ball_deadline_at <= ?
          AND ball_thrown_by IS NOT NULL`
@@ -83,7 +84,8 @@ export async function runPatrol(
       `SELECT r.*, a.last_seen_at AS holder_last_seen_at
        FROM requirements r
        JOIN agents a ON a.id = r.ball_holder_id
-       WHERE r.status NOT IN ('done', 'cancelled')
+       WHERE r.kind = 'task'
+         AND r.status NOT IN ('done', 'cancelled')
          AND r.ball_held_since <= ?
          AND (r.stagnation_warned_at IS NULL OR r.stagnation_warned_at <= ?)`
     )

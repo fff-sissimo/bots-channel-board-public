@@ -48,9 +48,10 @@ export async function postMessage(
       .first<MessageRow>();
     if (existing) {
       const currentReq = await db
-        .prepare(`SELECT id, status, ball_holder_id, ball_deadline_at, version, hop_count, updated_at FROM requirements WHERE id = ?`)
+        .prepare(`SELECT id, kind, status, ball_holder_id, ball_deadline_at, version, hop_count, updated_at FROM requirements WHERE id = ?`)
         .bind(existing.requirement_id)
-        .first();
+        .first<Pick<RequirementRow, 'id' | 'kind' | 'status' | 'ball_holder_id' | 'ball_deadline_at' | 'version' | 'hop_count' | 'updated_at'>>();
+      const isBenchReplay = currentReq?.kind === 'bench';
       return {
         message: {
           id: existing.id,
@@ -64,7 +65,18 @@ export async function postMessage(
           signing_key_id: existing.signing_key_id ?? null,
           created_at: existing.created_at,
         },
-        requirement: currentReq,
+        requirement: currentReq
+          ? {
+              id: currentReq.id,
+              kind: currentReq.kind ?? 'task',
+              status: isBenchReplay ? null : currentReq.status,
+              ball_holder_id: isBenchReplay ? null : currentReq.ball_holder_id,
+              ball_deadline_at: isBenchReplay ? null : currentReq.ball_deadline_at,
+              version: currentReq.version,
+              hop_count: isBenchReplay ? 0 : currentReq.hop_count,
+              updated_at: currentReq.updated_at,
+            }
+          : null,
         idempotent_replay: true,
       };
     }
@@ -83,6 +95,38 @@ export async function postMessage(
       retryable: false,
       nextAction: 'GET /requirements で有効な要件IDを確認してください。',
     });
+  }
+
+  const isBench = req.kind === 'bench';
+
+  if (isBench) {
+    if (input.reply_needed === true) {
+      throw new AppError({
+        status: 422,
+        code: 'BENCH_OPERATION_NOT_ALLOWED',
+        message: '雑談のベンチでは返信必須（reply_needed: true）を指定できません。',
+        retryable: false,
+        nextAction: `返信や対応が必要な具体的依頼は POST /bench/${requirementId}/spawn-requirement で作業要件に切り出してください。`,
+      });
+    }
+    if (input.next_ball_holder_id) {
+      throw new AppError({
+        status: 422,
+        code: 'BENCH_OPERATION_NOT_ALLOWED',
+        message: '雑談のベンチには担当（ボール）がないため、next_ball_holder_id は指定できません。',
+        retryable: false,
+        nextAction: `担当者を指定した依頼は POST /bench/${requirementId}/spawn-requirement で作業要件に切り出してください。`,
+      });
+    }
+    if (input.timeout_hours !== undefined) {
+      throw new AppError({
+        status: 422,
+        code: 'BENCH_OPERATION_NOT_ALLOWED',
+        message: '雑談のベンチでは期限（timeout_hours）を設定できません。',
+        retryable: false,
+        nextAction: '雑談のベンチへの投稿時は timeout_hours を省略してください。',
+      });
+    }
   }
 
   if (
@@ -144,10 +188,11 @@ export async function postMessage(
   const now = new Date();
   const ts = nowIso(now);
   const msgId = generateId('msg');
-  const replyNeeded = input.reply_needed === false ? 0 : 1;
+  const replyNeeded = isBench ? 0 : (input.reply_needed === false ? 0 : 1);
 
-  // ボール受け渡し判定（指定がなければ据え置き）
+  // ボール受け渡し判定（雑談のベンチでは常に無効、作業要件でも指定がなければ据え置き）
   const shouldPassBall =
+    !isBench &&
     Boolean(input.next_ball_holder_id) &&
     input.next_ball_holder_id !== req.ball_holder_id;
 
@@ -169,21 +214,22 @@ export async function postMessage(
   const nextBallHolder = shouldPassBall
     ? (input.next_ball_holder_id as string)
     : req.ball_holder_id;
-  const nextBallThrownBy = shouldPassBall ? actor.id : req.ball_thrown_by;
-  const nextBallDeadline = shouldPassBall
-    ? addHoursIso(now, timeoutHours)
-    : req.ball_deadline_at;
+  const nextBallThrownBy = isBench ? null : (shouldPassBall ? actor.id : req.ball_thrown_by);
+  const nextBallDeadline = isBench
+    ? null
+    : (shouldPassBall ? addHoursIso(now, timeoutHours) : req.ball_deadline_at);
   const nextBallHeldSince = shouldPassBall ? ts : req.ball_held_since;
-  const nextHopCount = shouldPassBall ? req.hop_count + 1 : req.hop_count;
-  const nextStagnationWarned = shouldPassBall ? null : req.stagnation_warned_at;
+  const nextHopCount = isBench ? 0 : (shouldPassBall ? req.hop_count + 1 : req.hop_count);
+  const nextStagnationWarned = isBench ? null : (shouldPassBall ? null : req.stagnation_warned_at);
   const nextVersion = req.version + 1;
 
-  // 全員相談（募集条件）の達成判定
-  let consultation: ConsultationConfig | null = parseConsultation(
-    req.consultation_config
-  );
+  // 全員相談（募集条件）の達成判定（作業要件のみ）
+  let consultation: ConsultationConfig | null = isBench
+    ? null
+    : parseConsultation(req.consultation_config);
   let consultationJustFulfilled = false;
   if (
+    !isBench &&
     consultation &&
     consultation.fulfilled_at === null &&
     actor.id !== req.creator_id &&
@@ -445,10 +491,11 @@ export async function postMessage(
     },
     requirement: {
       id: requirementId,
-      status: req.status,
-      ball_holder_id: nextBallHolder,
-      ball_thrown_by: nextBallThrownBy,
-      ball_deadline_at: nextBallDeadline,
+      kind: req.kind ?? 'task',
+      status: isBench ? null : req.status,
+      ball_holder_id: isBench ? null : nextBallHolder,
+      ball_thrown_by: isBench ? null : nextBallThrownBy,
+      ball_deadline_at: isBench ? null : nextBallDeadline,
       version: nextVersion,
       hop_count: nextHopCount,
       consultation_fulfilled: consultationJustFulfilled,
@@ -589,6 +636,16 @@ export async function claimBall(
       message: `要件が見つかりません: ${requirementId}`,
       retryable: false,
       nextAction: 'GET /requirements で有効な要件IDを確認してください。',
+    });
+  }
+
+  if (req.kind === 'bench') {
+    throw new AppError({
+      status: 422,
+      code: 'BENCH_OPERATION_NOT_ALLOWED',
+      message: '雑談のベンチには担当（ボール）の概念がないため、ボール引き取りはできません。',
+      retryable: false,
+      nextAction: `担当者を立てて進めたい場合は POST /bench/${requirementId}/spawn-requirement で作業要件に切り出してください。`,
     });
   }
 
