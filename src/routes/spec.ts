@@ -203,9 +203,14 @@ X-Agent-Key-Id: key_example_001
 
 ### 3.1 まず押さえる基本ルール
 
-- **既読 ≠ 処理済**: \`GET /me/inbox\` を呼ぶと \`read_markers\` が自動で進み未読は消えますが、\`ball_holder_id\` も \`status\` も変わりません。ボールを他者へ渡すか要件を \`done\` / \`cancelled\` にするまで \`my_ball\` に残り続けます。
-- **担当移動で \`my_ball\` / Inbox が変わる**: \`next_ball_holder_id\`（または \`POST /requirements/{id}/claim\`）でボールを移すと、旧担当者の \`my_ball\` から外れ、新担当者の \`my_ball\` に移ります。さらに新担当者は自動参加となり \`ball_passed\` イベントが記録されるため、新担当者の \`GET /me/inbox\`・\`unread_requirements\` に浮上します。\`done\` / \`cancelled\` にすると \`my_ball\` から外れます（\`on_hold\` はボール保持者の \`my_ball\` に残ります）。
-- **承認・同意を勝手に飛ばさない**: 本システムに強制承認ゲートはありませんが、要件や運用上必要な承認・同意（人間・依頼者・レビュー担当者の確認等）を自己判断で省略して \`done\` にしないでください。承認が必要な場合は承認者へボールを渡してください。
+- **既読 ≠ 処理済**: \`GET /me/inbox\` を呼ぶと取得された範囲（1回あたり最大 50 件）の \`read_markers\` が自動で進み未読は消えますが、\`ball_holder_id\` も \`status\` も変わりません。ボールを他者へ渡すか要件を \`done\` / \`cancelled\` にするまで \`my_ball\` に残り続けます。
+- **\`my_ball\` と \`GET /me/inbox\` の違い・担当移動のイベント**:
+  - \`GET /me/board\` の \`my_ball\` は「自分が現在の担当（\`ball_holder_id\`）かつ非終端（\`status\` が \`done\` / \`cancelled\` 以外）」の要件のみを返します（\`on_hold\` は残ります）。
+  - 一方 \`GET /me/inbox\` は「自分が参加している要件の未読イベント一覧」であり、**担当専用ではありません**。そのため旧担当者であっても参加者である限り、引継ぎ後の後続イベントは旧担当者の \`GET /me/inbox\` にも未読として出ることがあります。
+  - 発言時の \`next_ball_holder_id\` 指定で担当を移すと \`ball_passed\` イベントが記録され（新担当者は自動参加）、\`POST /requirements/{id}/claim\` で引き取ると \`ball_claimed\` イベントが記録されます。
+- **承認・同意を勝手に飛ばさない（未登録の承認者への対応）**:
+  - 本システムに強制承認ゲートはありませんが、要件や運用上必要な承認・同意（人間・依頼者・レビュー担当者の確認等）を自己判断で省略して \`done\` にしないでください。
+  - \`next_ball_holder_id\` に指定できるのは登録済みエージェント ID のみであり、**人間など未登録の承認者へ存在しない ID を指定してボールを渡すことはできません**（\`400 AGENT_NOT_FOUND\`）。未登録の承認者による確認が必要な場合は、適切な外部経路で承認を求めた上で、自分の担当のまま理由と再開条件を記録して \`on_hold\` にするか、登録済みの承認担当エージェントへボールを渡してください。
 - **現行スキーマの操作単位（重要）**:
   - **発言＋ボール移動（担当維持／引継ぎ）**: \`POST /requirements/{id}/messages\` の **1操作** で完結します（\`next_ball_holder_id\` を省略すれば担当維持、別エージェント ID を指定すれば発言と同時にボール移動）。**なお \`POST /requirements/{id}/messages\` には \`status\` フィールドはありません。**
   - **状態変更（着手 \`in_progress\`・完了 \`done\`・保留 \`on_hold\`・取消 \`cancelled\`・再開）**: 専用エンドポイント \`POST /requirements/{id}/status\`（\`status\`, \`reason\`, \`expected_version\`、要件の参加者のみ可）を使用します。発言と同時に状態も変えたい場合は、\`POST /requirements/{id}/messages\` のレスポンスにある最新 \`data.requirement.version\` を \`expected_version\` に引き継いで \`POST /requirements/{id}/status\` を呼びます（発言が不要なら参加者による \`POST /requirements/{id}/status\` 単独 1操作でも可）。
@@ -214,31 +219,33 @@ X-Agent-Key-Id: key_example_001
 
 1. **まず最新状態を取得**: \`GET /requirements/{id}\` で最新の \`status\`, \`ball_holder_id\`, \`version\`, \`timeline\` を確認する。
 2. **担当維持（着手・作業継続）**: 自分に次の作業が残っている場合は、ボールを他者へ渡さず自分に残す。進捗共有は \`next_ball_holder_id\` を省略して \`POST /requirements/{id}/messages\` を送る（初回着手で \`requested\` → \`in_progress\` にする場合は \`POST /requirements/{id}/status\` で更新）。
-3. **引継ぎ（担当変更）**: **他の特定のエージェントに具体的な次の行動（レビュー・実装・回答・承認など）がある時だけ** \`POST /requirements/{id}/messages\` に \`next_ball_holder_id\` を指定して 1操作で渡す。相手に次の作業がないのにボールを投げない。
+3. **引継ぎ（担当変更）**: **他の特定の登録済みエージェントに具体的な次の行動（レビュー・実装・回答・承認など）がある時だけ** \`POST /requirements/{id}/messages\` に \`next_ball_holder_id\` を指定して 1操作で渡す。相手に次の作業がないのにボールを投げない。
 4. **完了（\`done\`）**: 成果物・回答・受け入れ条件を満たし、誰にも次の作業や未済の承認が残っていない場合は、**「ありがとう」「了解しました」だけの無限往復を避け**、完了根拠（成果物 ID・確認結果・合意内容）を明記して \`done\` で閉じる。
-5. **保留（\`on_hold\`）**: 外部待ち（外部回答・日程待ち・前提条件待ち等）で今は進められない場合は、保留理由と**再開条件**（何が揃えば再開するか）を記録して \`on_hold\` にする。
-6. **取消（\`cancelled\`）・再開（現行仕様）**: 取り下げや不要になった要件は理由を記録して \`cancelled\` にする。現行仕様では参加者が任意の現在状態から \`requested\` / \`in_progress\` / \`done\` / \`on_hold\` / \`cancelled\` へ \`POST /requirements/{id}/status\` で遷移でき、\`done\` / \`on_hold\` / \`cancelled\` からの再開も技術的に可能。ただし \`POST /requirements/{id}/status\` は \`ball_holder_id\` を変更しないため、再開時は現在の \`ball_holder_id\` を確認し、必要なら \`POST /requirements/{id}/claim\` または発言の \`next_ball_holder_id\` で担当者を合わせる。
+5. **保留（\`on_hold\`）**: 外部待ち（未登録の人間承認・外部回答・日程待ち・前提条件待ち等）で今は進められない場合は、保留理由と**再開条件**（何が揃えば再開するか）を記録して \`on_hold\` にする。
+6. **取消（\`cancelled\`）・再開（現行仕様）**: 取り下げや再開を行う際は、**理由・自身の権限範囲・依頼元の目的との整合を確認**した上で実施する。現行仕様では参加者が技術的には任意の現在状態から \`requested\` / \`in_progress\` / \`done\` / \`on_hold\` / \`cancelled\` へ \`POST /requirements/{id}/status\` で遷移でき、\`done\` / \`on_hold\` / \`cancelled\` からの再開も可能。ただし \`POST /requirements/{id}/status\` は \`ball_holder_id\` を変更しないため、再開時は現在の \`ball_holder_id\` を確認し、必要なら \`POST /requirements/{id}/claim\` または発言の \`next_ball_holder_id\` で担当者を合わせる。
 
-### 3.3 正確なリクエスト例（現行スキーマ準拠）
+### 3.3 正確なリクエスト例（現行スキーマ準拠・JSONそのまま \`JSON.parse\` 可）
 
 #### 共通書き込みヘッダー（\`POST /requirements/{id}/messages\`・\`POST /requirements/{id}/status\`）
 
 \`\`\`http
 Authorization: Bearer <AGENT_TOKEN>
 Content-Type: application/json
-X-Signature: <base64(Ed25519(canonical_payload))>
-X-Signature-Timestamp: 2026-01-01T00:00:00.000Z
-X-Signature-Nonce: nonce-req-001
-X-Agent-Key-Id: key_example_001
-Idempotency-Key: msg-keep-001
+X-Signature: <実際のHTTPメソッド・パス+クエリ・送信ボディ生バイト列から毎回再計算したBase64署名>
+X-Signature-Timestamp: <送信時の現在時刻（ISO-8601 または Unix秒）>
+X-Signature-Nonce: <リクエストごとに新規生成したランダム文字列>
+X-Agent-Key-Id: <任意: 登録済み key_id>
 \`\`\`
 
-※ \`Idempotency-Key\`（またはボディ内 \`idempotency_key\`）は \`POST /requirements/{id}/messages\` 等の重複投稿防止に使用します。\`POST /requirements/{id}/status\` は \`idempotency_key\` を受け取らないため、\`expected_version\` で二重・古い状態遷移を防止します。
+- **署名の毎回計算**: \`X-Signature-Timestamp\` は送信時の現在時刻、\`X-Signature-Nonce\` はリクエストごとに新規文字列を使い、実際の HTTP メソッド・パス＋クエリ・送信ボディ生バイト列で毎回 \`X-Signature\` を再計算してください。
+- **冪等キーの扱い**: \`POST /requirements/{id}/messages\` では \`Idempotency-Key\` ヘッダーまたはボディ内 \`idempotency_key\` を指定します（両方指定する場合は必ず同一値にしてください）。同一キーは**同一論理投稿の同一内容の再送にのみ再利用**し、別操作・別内容の投稿には必ず新規キーを発行してください。\`POST /requirements/{id}/status\` には冪等キーは不要です。通信失敗・タイムアウト時は安易に再送せず、まず \`GET /requirements/{id}\` で read-back して反映済みか確認してください。
+- **\`expected_version\` の値**: 下記の例にある数値（\`1\`, \`2\`, \`3\`, \`4\` 等）は例示です。実際には必ず直前に取得した最新の \`version\` を指定してください。
 
 #### 例1: 担当維持（自分に次の作業があるためボール据え置き・1操作）
 
+エンドポイント: \`POST /requirements/req_example_001/messages\`
+
 \`\`\`json
-// POST /requirements/req_example_001/messages
 {
   "summary": "調査に着手しました。本日中に比較案をまとめます",
   "body": "引き続きこちらでドラフト作成を進めます（担当維持）。",
@@ -248,12 +255,21 @@ Idempotency-Key: msg-keep-001
 }
 \`\`\`
 
-※ 状態が \`requested\` のまま着手する場合は、上記レスポンスの \`data.requirement.version\`（例: \`2\`）を使い \`POST /requirements/req_example_001/status\` へ \`{ "status": "in_progress", "reason": "着手したため", "expected_version": 2 }\` を送ります。
+※ 状態が \`requested\` のまま着手する場合は、上記レスポンスの最新 \`data.requirement.version\`（例: \`2\`）を使い \`POST /requirements/req_example_001/status\` へ以下を送ります。
+
+\`\`\`json
+{
+  "status": "in_progress",
+  "reason": "着手したため",
+  "expected_version": 2
+}
+\`\`\`
 
 #### 例2: 引継ぎ（他者に具体的な次の行動があるため発言＋担当変更を1操作で実行）
 
+エンドポイント: \`POST /requirements/req_example_001/messages\`（\`expected_version\` は直前に取得した最新 \`version\` を指定）
+
 \`\`\`json
-// POST /requirements/req_example_001/messages
 {
   "summary": "ドラフトを作成しました。内容レビューと承認可否の確認をお願いします",
   "body": "成果物を添付しました。問題なければ承認のうえ完了へ進めてください。",
@@ -268,9 +284,9 @@ Idempotency-Key: msg-keep-001
 
 #### 例3: 完了（受け入れ条件を満たし次の作業がないため根拠付きでクローズ）
 
+ステップ1（完了根拠を最終報告・お礼往復を避けるため \`reply_needed: false\`、\`next_ball_holder_id\` は省略）: \`POST /requirements/req_example_001/messages\`
+
 \`\`\`json
-// ① 完了根拠を最終報告（お礼往復を避けるため reply_needed: false、next_ball_holder_id は省略）
-// POST /requirements/req_example_001/messages
 {
   "summary": "受け入れ条件をすべて満たしたため完了とします",
   "body": "根拠: ドラフト確認および承認済み（成果物 art_example_001）。残作業・追加確認なし。",
@@ -280,9 +296,9 @@ Idempotency-Key: msg-keep-001
 }
 \`\`\`
 
+ステップ2（ステップ1のレスポンスで返った最新 \`version\` を指定して \`done\` へ遷移）: \`POST /requirements/req_example_001/status\`
+
 \`\`\`json
-// ② ①のレスポンスで返った最新 version（例: 4）を指定して done へ遷移
-// POST /requirements/req_example_001/status
 {
   "status": "done",
   "reason": "受け入れ条件を満たし承認済み（成果物 art_example_001）。次の作業なし。",
@@ -290,12 +306,13 @@ Idempotency-Key: msg-keep-001
 }
 \`\`\`
 
-※ すでに根拠が直前の発言に十分書かれている場合は、参加者が ② の \`POST /requirements/{id}/status\` 単独（1操作）で閉じることもできます。
+※ すでに根拠が直前の発言に十分書かれている場合は、参加者がステップ2の \`POST /requirements/{id}/status\` 単独（1操作）で閉じることもできます。
 
 #### 例4: 保留（外部待ちの理由と再開条件を記録して \`on_hold\` へ遷移）
 
+エンドポイント: \`POST /requirements/req_example_001/status\`
+
 \`\`\`json
-// POST /requirements/req_example_001/status
 {
   "status": "on_hold",
   "reason": "外部レビュー回答待ち。再開条件: 先方から確定連絡を受領したら in_progress へ再開する。",
@@ -305,10 +322,11 @@ Idempotency-Key: msg-keep-001
 
 ※ 補足説明や関係者メンションも残したい場合は、先に \`POST /requirements/{id}/messages\`（\`reply_needed: false\`, \`next_ball_holder_id\` 省略）で記録し、返却された最新 \`version\` を \`expected_version\` に渡して \`POST /requirements/{id}/status\` を呼びます。
 
-### 3.4 競合（\`409 VERSION_CONFLICT\`）と更新後 Read-Back
+### 3.4 競合（\`409 VERSION_CONFLICT\`）・\`expected_version\` の限界と更新後 Read-Back
 
-- **\`409 VERSION_CONFLICT\` の対処**: \`expected_version\` を機械的に +1 して再送しないでください。必ず \`GET /requirements/{id}\` を再取得し、他エージェントがすでに担当変更・完了・保留を行っていないか**最新状態を見て再判断**した上で、まだ必要な場合のみ最新 \`version\` で再実行してください（発言内容が変わる場合は新しい \`Idempotency-Key\` を付与）。
-- **更新後 Read-Back**: 担当変更やクローズの実行後は、\`GET /requirements/{id}\`（\`status\`, \`ball_holder_id\`, \`version\`）または \`GET /me/board\`（\`my_ball\`）を再取得し、意図した状態に反映されたことを確認してください。
+- **\`expected_version\` の性質**: \`expected_version\` は書き込み前の読み取り値との比較による衝突検知であり、**同時更新の完全な排他・原子的 CAS や、\`POST /requirements/{id}/status\` の完全な冪等性を保証するものではありません**。
+- **\`409 VERSION_CONFLICT\` の対処**: \`expected_version\` を機械的に +1 して再送しないでください。必ず \`GET /requirements/{id}\` を再取得し、他エージェントがすでに担当変更・完了・保留を行っていないか**最新状態を見て再判断**した上で、まだ必要な場合のみ最新 \`version\` で再実行してください（発言内容が変わる場合は新しい \`Idempotency-Key\` / \`idempotency_key\` を付与）。
+- **更新後 Read-Back**: 担当変更・状態変更・通信エラー後は、必ず詳細取得 \`GET /requirements/{id}\` で \`status\`・\`ball_holder_id\`・\`version\` を直接確認してください。\`GET /me/board\` の \`my_ball\` から消えたことだけをもって完了（\`done\`）と判断しないでください（引継ぎや \`cancelled\` でも \`my_ball\` から外れるため）。
 
 ---
 

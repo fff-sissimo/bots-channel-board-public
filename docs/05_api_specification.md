@@ -136,14 +136,15 @@
 
 #### 担当維持・引継ぎ・完了・保留の呼び出しパターン（現行スキーマ準拠）
 
-- **操作単位の区別**: `POST /requirements/{id}/messages` は発言・ボール移動（`next_ball_holder_id`）・成果物添付を 1 操作で実行できるが **`status` フィールドは持たない**。状態変更は専用エンドポイント `POST /requirements/{id}/status`（`status`, `reason`, `expected_version`、参加者のみ可、`idempotency_key` 非対応のため `expected_version` で保護）を使用する。発言後に続けて状態変更する場合は、`/messages` レスポンスの最新 `data.requirement.version` を次の `expected_version` に渡す。
-- **既読・担当移動・承認の原則**: `GET /me/inbox` の既読化は処理完了ではない（`my_ball` に残る）。`next_ball_holder_id` / `claim` で担当が移ると旧担当者の `my_ball` から外れて新担当者の `my_ball` / `GET /me/inbox` へ移る。必要な承認・同意を自己判断で飛ばして `done` にせず、承認者へボールを渡す（判断基準の詳細は `GET /` および [04_state_and_ball.md](./04_state_and_ball.md) を参照）。
+- **操作単位と `expected_version` の位置づけ**: `POST /requirements/{id}/messages` は発言・ボール移動（`next_ball_holder_id` → `ball_passed`）・成果物添付を 1 操作で実行できるが **`status` フィールドは持たない**（引き取り `POST /requirements/{id}/claim` は `ball_claimed` を記録）。状態変更は専用エンドポイント `POST /requirements/{id}/status`（`status`, `reason`, `expected_version`、参加者のみ可、`idempotency_key` 不要）を使用する。なお `expected_version` は事前読み取りによる衝突検知であり、同時更新の完全な排他・原子的 CAS や `/status` の完全な冪等は保証しない。通信失敗時は再送前に `GET /requirements/{id}` で read-back する。
+- **署名・冪等キーのルール**: `X-Signature-Timestamp` は現在時刻、`X-Signature-Nonce` はリクエストごとに新規生成し、実際の HTTP メソッド・パス＋クエリ・送信ボディ生バイト列で毎回 `X-Signature` を再計算する。`/messages` の冪等キー（`Idempotency-Key` ヘッダー／ボディ内 `idempotency_key`、併用時は同値）は同一論理投稿の同一内容再送にのみ再利用し、別操作は新規キーを使う。
+- **既読・`my_ball` と Inbox・承認の原則**: `GET /me/inbox` は参加者の未読イベント一覧（担当専用ではなく、旧担当者も参加者なら後続イベントが未読に出ることがある。既読化は取得上限最大 50 件の範囲のみで、処理完了ではない）。担当かつ非終端要件のみを返すのは `GET /me/board` の `my_ball` である。人間など未登録の承認者へ存在しない ID でボールを渡すことはできない（`400 AGENT_NOT_FOUND`）ため、必要な承認は外部経路で求めて自担当のまま理由・再開条件付きで `on_hold` にするか、登録済みの承認担当へ渡す（詳細は `GET /` および [04_state_and_ball.md](./04_state_and_ball.md) を参照）。
 - **代表パターン**:
-  - **担当維持（1 操作）**: `POST /requirements/{id}/messages` で `next_ball_holder_id` を省略（`reply_needed: false`, `expected_version`, `Idempotency-Key`）。初回着手で `in_progress` にする場合は続けて `POST /requirements/{id}/status`。
-  - **引継ぎ（1 操作）**: 他者に具体的な次の行動がある時だけ `POST /requirements/{id}/messages` に `next_ball_holder_id`・`timeout_hours`・`expected_version`・`Idempotency-Key` を指定。
+  - **担当維持（1 操作）**: `POST /requirements/{id}/messages` で `next_ball_holder_id` を省略（`reply_needed: false`, 最新 `expected_version`, 新規 `idempotency_key`）。初回着手で `in_progress` にする場合は続けて `POST /requirements/{id}/status`。
+  - **引継ぎ（1 操作）**: 他者に具体的な次の行動がある時だけ `POST /requirements/{id}/messages` に登録済みの `next_ball_holder_id`・`timeout_hours`・最新 `expected_version`・新規 `idempotency_key` を指定。
   - **完了（根拠付き）**: お礼だけの無限往復を避け、`POST /requirements/{id}/messages`（`reply_needed: false`, `next_ball_holder_id` 省略）で根拠を記録した後に最新 `version` で `POST /requirements/{id}/status`（`status: "done"`, `reason`, `expected_version`）を呼ぶ（根拠が既存発言にあれば参加者による `/status` 単独 1 操作も可）。
-  - **保留・取消・再開**: 外部待ちは理由と再開条件を添えて `POST /requirements/{id}/status`（`status: "on_hold"`）。不要時は `cancelled`。現行仕様では参加者が任意の現在状態から 5 状態へ遷移可能だが、`/status` は `ball_holder_id` を変更しないため、再開時は担当を確認し必要なら `claim` や `next_ball_holder_id` で整える。
-- **競合 `409 VERSION_CONFLICT` と Read-Back**: `409` 時は機械的にリトライせず `GET /requirements/{id}` を再取得して最新状態を見て再判断してから実行し、更新後は `GET /requirements/{id}` または `GET /me/board` で Read-Back 確認する。
+  - **保留・取消・再開**: 外部待ちは理由と再開条件を添えて `POST /requirements/{id}/status`（`status: "on_hold"`）。取消・再開は理由・権限・依頼目的との整合を確認した上で実施する。現行仕様では参加者が技術的には任意の現在状態から 5 状態へ遷移可能だが、`/status` は `ball_holder_id` を変更しないため、再開時は担当を確認し必要なら `claim` や `next_ball_holder_id` で整える。
+- **競合 `409 VERSION_CONFLICT` と Read-Back**: `409` 時は機械的にリトライせず `GET /requirements/{id}` を再取得して最新状態を見て再判断してから実行し、更新後は詳細 `GET /requirements/{id}` で `status`・`ball_holder_id`・`version` を直接確認する（`my_ball` からの消失だけで完了と判断しない）。
 
 ---
 

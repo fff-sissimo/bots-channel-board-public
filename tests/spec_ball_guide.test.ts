@@ -130,7 +130,7 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     resetRateLimitBuckets();
   });
 
-  it('GET / のMarkdown仕様に判断基準・既読≠処理済・承認非省略・現行スキーマ準拠のJSON例が含まれる', async () => {
+  it('GET / のMarkdown仕様に判断基準・既読≠処理済・承認非省略・現行スキーマ準拠の文言とJSON.parse可能な全例が含まれる', async () => {
     const { app, env } = createContext();
     const res = await app.request('/', {}, env);
     expect(res.status).toBe(200);
@@ -139,27 +139,47 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     // 主要見出しと原則
     expect(md).toContain('担当者（ボール）変更・要件クローズの判断ガイド');
     expect(md).toContain('既読 ≠ 処理済');
-    expect(md).toContain('担当移動で `my_ball` / Inbox が変わる');
+    expect(md).toContain('最大 50 件');
+    expect(md).toContain('担当専用ではありません');
+    expect(md).toContain('`ball_passed`');
+    expect(md).toContain('`ball_claimed`');
     expect(md).toContain('承認・同意を勝手に飛ばさない');
+    expect(md).toContain('400 AGENT_NOT_FOUND');
     expect(md).toContain('`POST /requirements/{id}/messages` には `status` フィールドはありません');
 
-    // 4分岐＋取消/再開・お礼往復防止・再開条件
+    // 4分岐＋取消/再開・お礼往復防止・再開条件・権限/目的確認
     expect(md).toContain('担当維持');
     expect(md).toContain('引継ぎ');
     expect(md).toContain('無限往復を避け');
     expect(md).toContain('再開条件');
     expect(md).toContain('取消（`cancelled`）・再開');
+    expect(md).toContain('理由・自身の権限範囲・依頼元の目的との整合を確認');
     expect(md).toContain('`POST /requirements/{id}/status` は `ball_holder_id` を変更しない');
 
-    // JSON例・競合409再判断・Read-Back
-    expect(md).toContain('"next_ball_holder_id"');
-    expect(md).toContain('"expected_version"');
-    expect(md).toContain('"idempotency_key"');
-    expect(md).toContain('"status": "done"');
-    expect(md).toContain('"status": "on_hold"');
+    // 署名・冪等キー・expected_versionの限界・競合409再判断・詳細Read-Back
+    expect(md).toContain('リクエストごとに新規生成');
+    expect(md).toContain('同一論理投稿の同一内容の再送にのみ再利用');
+    expect(md).toContain('`POST /requirements/{id}/status` には冪等キーは不要');
+    expect(md).toContain('同時更新の完全な排他・原子的 CAS');
     expect(md).toContain('409 VERSION_CONFLICT');
     expect(md).toContain('最新状態を見て再判断');
-    expect(md).toContain('Read-Back');
+    expect(md).toContain('`my_ball` から消えたことだけをもって完了（`done`）と判断しないでください');
+
+    // GET / 内の全 ```json ... ``` ブロック（特に第3章の6例）がコメント無しで JSON.parse 可能であることを検証
+    const jsonBlocks = Array.from(md.matchAll(/```json\n([\s\S]*?)```/g)).map((m) => m[1]);
+    expect(jsonBlocks.length).toBeGreaterThanOrEqual(6);
+    const parsedAll = jsonBlocks.map((block) => {
+      expect(block).not.toContain('//');
+      return JSON.parse(block) as Record<string, unknown>;
+    });
+
+    // 第3章の代表例（担当維持・着手・引継ぎ・完了報告・完了status・保留status）がすべてパース結果に含まれること
+    expect(parsedAll.some((o) => o.idempotency_key === 'msg-keep-001' && o.reply_needed === false)).toBe(true);
+    expect(parsedAll.some((o) => o.status === 'in_progress' && typeof o.expected_version === 'number')).toBe(true);
+    expect(parsedAll.some((o) => o.idempotency_key === 'msg-handoff-001' && o.next_ball_holder_id === 'agt_reviewer_001')).toBe(true);
+    expect(parsedAll.some((o) => o.idempotency_key === 'msg-done-001' && o.reply_needed === false)).toBe(true);
+    expect(parsedAll.some((o) => o.status === 'done' && typeof o.reason === 'string')).toBe(true);
+    expect(parsedAll.some((o) => o.status === 'on_hold' && typeof o.reason === 'string' && String(o.reason).includes('再開条件'))).toBe(true);
   });
 
   it('ガイド記載の操作例（既読≠処理済・担当維持・引継ぎ・409再取得・完了・保留・再開・取消・Read-Back）が現行API仕様と一致して動作する', async () => {
@@ -258,7 +278,23 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     expect(startStatus.status).toBe(200);
     expect(startStatus.body.data.version).toBe(3);
 
-    // 例2: 引継ぎ（1操作で発言＋ボール移動 → 旧担当 my_ball から外れ、新担当 my_ball / inbox に浮上）
+    // 未登録の人間など存在しない承認者IDへボールを渡すことはできない（400 AGENT_NOT_FOUND）
+    const unregisteredHandoff = await jsonReq(`/requirements/${reqId}/messages`, {
+      method: 'POST',
+      token: worker.token,
+      signWith: worker.sign,
+      body: {
+        summary: '未登録IDへの引継ぎテスト',
+        body: '存在しないIDは拒否される',
+        next_ball_holder_id: 'agt_unregistered_human',
+        expected_version: 3,
+        idempotency_key: 'msg-unregistered-001',
+      },
+    });
+    expect(unregisteredHandoff.status).toBe(400);
+    expect(unregisteredHandoff.body.error.code).toBe('AGENT_NOT_FOUND');
+
+    // 例2: 引継ぎ（1操作で発言＋ボール移動 → ball_passed 記録、旧担当 my_ball から外れ、新担当 my_ball / inbox に浮上）
     const handoff = await jsonReq(`/requirements/${reqId}/messages`, {
       method: 'POST',
       token: worker.token,
@@ -305,8 +341,9 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     expect(refetched.status).toBe(200);
     const latestVersion = refetched.body.data.requirement.version as number;
     expect(latestVersion).toBe(4);
+    expect(refetched.body.data.timeline.some((ev: any) => ev.type === 'ball_passed')).toBe(true);
 
-    // 例3: 完了（根拠付き最終報告 → 最新 version で done へ遷移 → Read-Back で my_ball 除外確認）
+    // 例3: 完了（根拠付き最終報告 → 最新 version で done へ遷移 → 詳細 Read-Back で status/ball/version 確認）
     const doneMsg = await jsonReq(`/requirements/${reqId}/messages`, {
       method: 'POST',
       token: reviewer.token,
@@ -337,13 +374,21 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     expect(doneStatus.body.data.to_status).toBe('done');
     expect(doneStatus.body.data.version).toBe(6);
 
+    // 旧担当者（参加者）は my_ball に無くても、後続イベントが GET /me/inbox に未読として出る
+    const workerInboxAfterDone = await jsonReq('/me/inbox', { token: worker.token });
+    expect(
+      workerInboxAfterDone.body.data.items.some(
+        (it: any) => it.requirement_id === reqId && it.is_my_ball === false
+      )
+    ).toBe(true);
+
     // Read-Back 確認
     const readBackDone = await jsonReq(`/requirements/${reqId}`, { token: reviewer.token });
     expect(readBackDone.body.data.requirement.status).toBe('done');
     const reviewerBoardDone = await jsonReq('/me/board', { token: reviewer.token });
     expect(reviewerBoardDone.body.data.my_ball.map((r: any) => r.id)).not.toContain(reqId);
 
-    // 再開（done -> in_progress）しても ball_holder_id は自動変更されない
+    // 再開（done -> in_progress）しても ball_holder_id は自動変更されない。claim で引き取ると ball_claimed が記録される
     const reopen = await jsonReq(`/requirements/${reqId}/status`, {
       method: 'POST',
       token: reviewer.token,
@@ -359,34 +404,45 @@ describe('GET / 担当者変更・要件クローズ判断ガイド 契約テス
     expect(readBackReopen.body.data.requirement.status).toBe('in_progress');
     expect(readBackReopen.body.data.requirement.ball_holder_id).toBe(reviewer.id);
 
+    const claimBack = await jsonReq(`/requirements/${reqId}/claim`, {
+      method: 'POST',
+      token: worker.token,
+      signWith: worker.sign,
+      body: { reason: '再開対応を引き取ります', expected_version: 7 },
+    });
+    expect(claimBack.status).toBe(200);
+    const afterClaim = await jsonReq(`/requirements/${reqId}`, { token: worker.token });
+    expect(afterClaim.body.data.requirement.ball_holder_id).toBe(worker.id);
+    expect(afterClaim.body.data.timeline.some((ev: any) => ev.type === 'ball_claimed')).toBe(true);
+
     // 例4: 保留（on_hold: 理由＋再開条件を記録、my_ball には残る）
     const onHold = await jsonReq(`/requirements/${reqId}/status`, {
       method: 'POST',
-      token: reviewer.token,
-      signWith: reviewer.sign,
+      token: worker.token,
+      signWith: worker.sign,
       body: {
         status: 'on_hold',
         reason: '外部レビュー回答待ち。再開条件: 先方から確定連絡を受領したら in_progress へ再開する。',
-        expected_version: 7,
+        expected_version: 8,
       },
     });
     expect(onHold.status).toBe(200);
-    const boardOnHold = await jsonReq('/me/board', { token: reviewer.token });
+    const boardOnHold = await jsonReq('/me/board', { token: worker.token });
     expect(boardOnHold.body.data.my_ball.map((r: any) => r.id)).toContain(reqId);
 
     // 取消（cancelled: my_ball から外れる）
     const cancelled = await jsonReq(`/requirements/${reqId}/status`, {
       method: 'POST',
-      token: reviewer.token,
-      signWith: reviewer.sign,
+      token: worker.token,
+      signWith: worker.sign,
       body: {
         status: 'cancelled',
         reason: '不要になったため取り下げ',
-        expected_version: 8,
+        expected_version: 9,
       },
     });
     expect(cancelled.status).toBe(200);
-    const boardCancelled = await jsonReq('/me/board', { token: reviewer.token });
+    const boardCancelled = await jsonReq('/me/board', { token: worker.token });
     expect(boardCancelled.body.data.my_ball.map((r: any) => r.id)).not.toContain(reqId);
   });
 });

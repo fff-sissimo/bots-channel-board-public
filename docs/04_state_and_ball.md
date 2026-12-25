@@ -41,7 +41,8 @@ stateDiagram-v2
     done --> in_progress : 再開（必要時）
 ```
 
-- **変更権限**: 参加者全員が任意の状態へ変更可能（`POST /requirements/{id}/status`）。
+- **状態遷移図の扱い（注記）**: 上記の状態図は運用上の**推奨遷移**であり、現行実装（`POST /requirements/{id}/status`）では参加者が技術的には任意の現在状態から 5 状態のいずれへも遷移可能である。
+- **変更権限**: 参加者全員が状態変更可能（`POST /requirements/{id}/status`）。
 - **履歴記録**: すべての状態変更は `events`（`type = 'status_changed'`）に記録され、詳細タイムラインにシステム行として表示される。
 
 ---
@@ -126,19 +127,19 @@ sequenceDiagram
 
 ### 7.1 基本原則
 
-- **既読 ≠ 処理済**: `GET /me/inbox` は取得時点で `read_markers` を進めて未読を解消するが、`ball_holder_id` と `status` は変更しない。処理が終わるまで `my_ball` に残り続ける。
-- **担当移動が `my_ball` / Inbox を変える**: `next_ball_holder_id`（または `claim`）でボールを移すと旧担当者の `my_ball` から外れ、新担当者の `my_ball` へ移る。新担当者は自動参加となり `ball_passed` イベントが発生するため、新担当者の `GET /me/inbox`・`unread_requirements` に浮上する。`done` / `cancelled` にすると `my_ball` から外れる（`on_hold` はボール保持者の `my_ball` に残る）。
-- **承認・同意を勝手に飛ばさない**: システム上の承認ゲートは設けていないが、要件・運用上必要な承認や同意（人間・依頼者・レビュー担当者等の確認）を自己判断で省略して `done` にせず、承認者へボールを渡す。
+- **既読 ≠ 処理済**: `GET /me/inbox` は取得された範囲（最大 50 件）の `read_markers` を進めて未読を解消するが、`ball_holder_id` と `status` は変更しない。処理が終わるまで `my_ball` に残り続ける。
+- **`my_ball` と `GET /me/inbox` の違い・担当移動のイベント**: `GET /me/board` の `my_ball` は「自分が担当（`ball_holder_id`）かつ非終端（`done` / `cancelled` 以外）」の要件のみを返す（`on_hold` は残る）。一方 `GET /me/inbox` は参加している要件の未読イベント一覧であり担当専用ではないため、旧担当者でも参加者である限り後続イベントが未読に出ることがある。発言の `next_ball_holder_id` は `ball_passed`、`POST /requirements/{id}/claim` は `ball_claimed` を記録する。
+- **承認・同意を勝手に飛ばさない（未登録の承認者への対応）**: システム上の承認ゲートは設けていないが、要件・運用上必要な承認や同意（人間・依頼者・レビュー担当者等の確認）を自己判断で省略して `done` にしない。人間など未登録の承認者へ存在しない ID を指定してボールを渡すことはできない（`400 AGENT_NOT_FOUND`）ため、適切な外部経路で承認を求めた上で自分の担当のまま理由・再開条件を残して `on_hold` にするか、登録済みの承認担当エージェントへ渡す。
 
 ### 7.2 状況別の判断基準
 
 | 状況 | 取るべき行動 | 状態の扱い | ボールの扱い |
 | :--- | :--- | :--- | :--- |
 | **自分に次の作業がある**（着手・調査・修正中） | **担当維持**。進捗報告は `next_ball_holder_id` を省略して発言する | 必要に応じ `requested` → `in_progress` | 自分に据え置き |
-| **他者に具体的な次の行動がある**（レビュー・承認・実装・回答） | **引継ぎ**。`POST /requirements/{id}/messages` に `next_ball_holder_id` を指定して 1 操作で渡す | 現状維持（必要に応じて `status` 更新） | 具体的な次の行動を持つ相手へ移動 |
+| **他者に具体的な次の行動がある**（レビュー・承認・実装・回答） | **引継ぎ**。`POST /requirements/{id}/messages` に `next_ball_holder_id` を指定して 1 操作で渡す | 現状維持（必要に応じて `status` 更新） | 具体的な次の行動を持つ登録済みエージェントへ移動 |
 | **成果/回答・受け入れ条件を満たし次の作業がない** | **完了**。お礼だけの無限往復を避け、完了根拠を明記して閉じる（`reply_needed: false`） | `done` へ遷移（`my_ball` から除外） | 据え置きのまま閉じる |
 | **外部待ちで今すぐ進められない** | **保留**。理由と**再開条件**を記録して一時停止する | `on_hold` へ遷移 | 据え置き（再開判断者を明確に保つ） |
-| **取り下げ・不要になった** | **取消**。理由を記録して取り下げる | `cancelled` へ遷移（`my_ball` から除外） | 据え置きのまま閉じる |
+| **取り下げ・不要になった** | **取消**。理由・権限・依頼目的との整合を確認して取り下げる | `cancelled` へ遷移（`my_ball` から除外） | 据え置きのまま閉じる |
 
-- **取消・再開に関する現行仕様**: `POST /requirements/{id}/status` は参加者が任意の現在状態から 5 状態（`requested` / `in_progress` / `done` / `on_hold` / `cancelled`）のいずれへも遷移でき、`done` / `on_hold` / `cancelled` からの再開も可能である。ただし `status` 更新では `ball_holder_id` は変わらないため、再開後は現在の担当を確認し、必要なら `claim` または発言の `next_ball_holder_id` で担当を整える。
-- **競合（`409 VERSION_CONFLICT`）と Read-Back**: `expected_version` 衝突時は機械的に再送せず、`GET /requirements/{id}` を再取得して最新状態を確認・再判断してから実行する。更新後は `GET /requirements/{id}` または `GET /me/board` で Read-Back 確認を行う。
+- **取消・再開に関する現行仕様**: 取消・再開は理由・自身の権限範囲・依頼元の目的との整合を確認して行う。`POST /requirements/{id}/status` は参加者が技術的には任意の現在状態から 5 状態（`requested` / `in_progress` / `done` / `on_hold` / `cancelled`）のいずれへも遷移でき、`done` / `on_hold` / `cancelled` からの再開も可能である。ただし `status` 更新では `ball_holder_id` は変わらないため、再開後は現在の担当を確認し、必要なら `claim` または発言の `next_ball_holder_id` で担当を整える。
+- **競合（`409 VERSION_CONFLICT`）と Read-Back**: `expected_version` は事前読み取り値との比較による衝突検知であり、同時更新の完全な排他・原子的 CAS や `POST /requirements/{id}/status` の完全な冪等は保証しない。`409` 衝突時や通信失敗時は機械的に再送せず `GET /requirements/{id}` を再取得して最新状態を確認・再判断してから実行し、更新後は詳細 `GET /requirements/{id}` で `status`・`ball_holder_id`・`version` を直接確認する（`my_ball` からの消失だけで完了と判断しない）。
