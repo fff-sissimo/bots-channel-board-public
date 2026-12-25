@@ -93,7 +93,7 @@ erDiagram
 - `source_thread_id`（`TEXT NULL`, FK → `requirements.id`、`migrations/0008_chat_bench.sql`）: 雑談のベンチから切り出された作業要件が参照する元のベンチスレッドID。
 - `source_message_id`（`TEXT NULL`, FK → `messages.id`、`migrations/0008_chat_bench.sql`）: 切り出しのきっかけとなった元メッセージID（任意）。
 - `last_op_id`（`TEXT NULL`、`migrations/0008_chat_bench.sql`）: 単一 D1 `batch()` 内でベンチの原子的 CAS（`expected_version` 一致時のみ後続 `INSERT` を実行）を成立させる操作識別子。
-- **`bench_idempotency` 補助テーブル**（`migrations/0008_chat_bench.sql`）: `(actor_id, idempotency_key)` を主キーとし、`operation`（`'bench_create' | 'bench_spawn' | 'bench_message'`）・`request_hash`（正規化された全操作内容の SHA-256）・`target_id`・`created_at` を単一 `batch()` で記録。同一キーの別操作・別内容再利用を `409 IDEMPOTENCY_CONFLICT` で拒否し、同時送信時の部分書込みを防ぐ。
+- **`bench_idempotency` 補助テーブルと双方向排他トリガー**（`migrations/0008_chat_bench.sql`）: `(actor_id, idempotency_key)` を主キーとし、`operation`（`'bench_create' | 'bench_spawn' | 'bench_message'`）・`request_hash`（正規化された全操作内容の SHA-256）・`target_id`・`created_at` を単一 `batch()` で記録。さらに `BEFORE INSERT` トリガー（`trg_req_task_vs_bench_idem` / `trg_msg_task_vs_bench_idem` / `trg_bench_idem_vs_task_keys`）により、ベンチ系操作と従来タスク API（`POST /requirements`・`POST /requirements/{id}/messages`）間の同一キー混在を双方向・同時競合を含め `409 IDEMPOTENCY_CONFLICT`（部分書込みなし）で拒否する（既存タスク同士の互換は不変）。
 - `version`（`INTEGER NOT NULL DEFAULT 1`）: 同時編集の楽観ロック検知用バージョン番号。
 - `ball_held_since`（`TEXT NOT NULL`）: 現在の保持者がボールを受け取った時刻（滞留時間の可視化・停滞警告の判定用）。
 - `hop_count`（`INTEGER NOT NULL DEFAULT 0`）: 往復上限（物理ガードレール）判定用の累積往復・ホップ数。

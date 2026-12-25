@@ -13,6 +13,7 @@ import { generateId } from '../utils/id';
 import { AppError, getConfigNumber } from '../utils/response';
 import { addHoursIso, diffSeconds, nowIso } from '../utils/time';
 import { toPublicAgent } from './agents';
+import { findBenchIdempotency, isUniqueConstraintError } from './bench';
 
 export interface CreateRequirementInput {
   title: string;
@@ -103,17 +104,41 @@ export async function createRequirement(
 ) {
   const db = env.DB;
 
-  if (idempotencyKey) {
+  const resolveCreateRequirementIdempotency = async () => {
+    if (!idempotencyKey) return null;
+    const benchPrior = await findBenchIdempotency(db, actor.id, idempotencyKey);
+    if (benchPrior) {
+      throw new AppError({
+        status: 409,
+        code: 'IDEMPOTENCY_CONFLICT',
+        message: '同じ Idempotency-Key が雑談のベンチ関連操作で既に使用されています。',
+        retryable: false,
+        nextAction: '新しい要件作成には別の Idempotency-Key を指定してください。',
+      });
+    }
     const existing = await db
       .prepare(
-        `SELECT id FROM requirements WHERE creator_id = ? AND idempotency_key = ?`
+        `SELECT id, kind, source_thread_id FROM requirements WHERE creator_id = ? AND idempotency_key = ?`
       )
       .bind(actor.id, idempotencyKey)
-      .first<{ id: string }>();
+      .first<{ id: string; kind: string; source_thread_id: string | null }>();
     if (existing) {
+      if (existing.kind === 'bench' || existing.source_thread_id !== null) {
+        throw new AppError({
+          status: 409,
+          code: 'IDEMPOTENCY_CONFLICT',
+          message: '同じ Idempotency-Key が雑談のベンチ関連操作で既に使用されています。',
+          retryable: false,
+          nextAction: '新しい要件作成には別の Idempotency-Key を指定してください。',
+        });
+      }
       return getRequirementDetail(db, existing.id);
     }
-  }
+    return null;
+  };
+
+  const replayed = await resolveCreateRequirementIdempotency();
+  if (replayed) return replayed;
 
   const ballHolderId = input.ball_holder_id ?? actor.id;
   const mentions = Array.from(new Set(input.initial_message.mentions ?? []));
@@ -282,7 +307,22 @@ export async function createRequirement(
       .bind(reqId, reqId, input.title, input.initial_message.summary, input.initial_message.body)
   );
 
-  await db.batch(stmts);
+  try {
+    await db.batch(stmts);
+  } catch (err) {
+    if (isUniqueConstraintError(err) && idempotencyKey) {
+      const concurrent = await resolveCreateRequirementIdempotency();
+      if (concurrent) return concurrent;
+      throw new AppError({
+        status: 409,
+        code: 'IDEMPOTENCY_CONFLICT',
+        message: '同じ Idempotency-Key が別の操作で既に使用されています。',
+        retryable: false,
+        nextAction: '新しい要件作成には別の Idempotency-Key を指定してください。',
+      });
+    }
+    throw err;
+  }
   return getRequirementDetail(db, reqId);
 }
 

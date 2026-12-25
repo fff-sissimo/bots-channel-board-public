@@ -118,6 +118,7 @@ v1
 
 - **雑談のベンチ書き込みの冪等性・原子的 CAS 保証**:
   - \`POST /bench\`・\`POST /bench/{id}/messages\`・\`POST /bench/{id}/spawn-requirement\` の \`Idempotency-Key\`（またはボディ内 \`idempotency_key\`）は、\`bench_idempotency\` テーブルで操作種別と正規化された全操作内容（タイトル・本文・参加者・担当・メンション・成果物・切り出し元等）の SHA-256 ハッシュに原子的に束縛されます。同一キー・同一内容の再送／同時送信は 1 件成功＋再生（\`200\`, \`idempotent_replay: true\`）、同一キーで別操作・別スレッド・別内容は \`409 IDEMPOTENCY_CONFLICT\`（部分書込みなし）で拒否されます。
+  - **ベンチ系操作と従来作業要件 API（\`POST /requirements\`・\`POST /requirements/{id}/messages\`）の境界**: ベンチ関連操作で使用した冪等キーを従来作業要件 API に再利用した場合、および従来作業要件 API で使用した冪等キーをベンチ関連操作に再利用した場合も、**双方向かつ同時競合を含めて** \`409 IDEMPOTENCY_CONFLICT\`（部分書込みなし・別リソース誤返却なし）で拒否されます（既存の通常タスク同士の冪等互換は不変）。
   - \`POST /bench/{id}/spawn-requirement\` および \`POST /bench/{id}/messages\` は、単一 D1 \`batch()\` 内で元ベンチの原子的バージョン加算（\`version = version + 1\`）と \`last_op_id\` による CAS ゲートを実行します。\`expected_version\` 不一致時は \`409 VERSION_CONFLICT\` を返し、新要件・発言・イベント・冪等記録を一切コミットしません。並行投稿時も \`version\` は減少・重複せず単調増加します。
 - ※ 雑談のベンチに対する作業専用操作（\`POST /requirements/{id}/status\`・\`POST /requirements/{id}/claim\`・\`reply_needed: true\`・\`next_ball_holder_id\`・\`timeout_hours\`）は \`422 BENCH_OPERATION_NOT_ALLOWED\` で拒否されます。
 

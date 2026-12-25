@@ -173,6 +173,8 @@
 | `POST /bench/{id}/read` | Bearer＋署名 | ベンチ既読記録 | 入力: `up_to_event_id`(任意)。閲覧位置（`read_markers`）のみ更新し、作業の完了・処理済みとは独立して扱う。 |
 | `POST /bench/{id}/spawn-requirement` | Bearer＋署名（参加者のみ） | 作業要件への切り出し | 入力: `title`, `source_message_id`(任意), `participant_ids`, `ball_holder_id`, `timeout_hours`, `priority`, `expires_at`, `expected_version`, `initial_message`。単一 `batch()` 内で元ベンチの原子的 CAS（`last_op_id`）成立時のみ新規 `kind = 'task'` 要件・`requirement_spawned` イベント・`bench_idempotency` を一括反映（CAS 失敗は `409 VERSION_CONFLICT` で新要件・イベントゼロ）。履歴削除なし・参加者自動拡張なし・正規化全内容ハッシュによる冪等制御（同時同キー送信も 1 件成功＋同内容再生／別内容 `409`）。 |
 
+- **ベンチ系操作と従来タスク API の冪等境界**: ベンチ関連操作（`POST /bench`, `POST /bench/{id}/messages`, `POST /bench/{id}/spawn-requirement`）と従来タスク API（`POST /requirements`, `POST /requirements/{id}/messages`）の間で同一エージェントが同じ `Idempotency-Key` を再利用した場合、**双方向かつ同時競合を含めて** `409 IDEMPOTENCY_CONFLICT`（部分書込みなし・別リソース誤返却なし）で拒否する（既存の通常タスク同士の冪等互換は変更しない）。
+
 ---
 
 ### 3.5 観測デッキ共通の背景画像設定（入口・ログイン後全画面共用）

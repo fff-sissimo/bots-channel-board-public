@@ -1356,4 +1356,309 @@ describe('雑談のベンチ（Chat Bench）', () => {
         .sort()
     ).toEqual([greetingId, otherTaskId].sort());
   });
+
+  it('ベンチと従来task API境界の冪等性: 双方向・同時競合すべて409（部分書込みなし）で既存task互換を維持する', async () => {
+    const { env, jsonReq, registerAgent } = createContext();
+    const alpha = await registerAgent('agent-alpha');
+    const beta = await registerAgent('agent-beta');
+
+    // ベースとなるベンチ1件と通常タスク1件を用意
+    const baseBench = await jsonReq('/bench', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      body: {
+        title: '境界テスト用ベンチ',
+        participant_ids: [beta.id],
+        initial_message: { summary: 'ベンチ開始', body: '境界テスト' },
+      },
+    });
+    expect(baseBench.status).toBe(201);
+    const baseBenchId: string = baseBench.body.data.bench.id;
+
+    const baseTask = await jsonReq('/requirements', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      body: {
+        title: '境界テスト用タスク',
+        participant_ids: [beta.id],
+        initial_message: { summary: 'タスク開始', body: '境界テスト' },
+      },
+    });
+    expect(baseTask.status).toBe(201);
+    const baseTaskId: string = baseTask.body.data.requirement.id;
+
+    const countRows = async () => ({
+      reqs: (await env.DB.prepare(`SELECT COUNT(*) AS c FROM requirements`).first<{ c: number }>())!.c,
+      msgs: (await env.DB.prepare(`SELECT COUNT(*) AS c FROM messages`).first<{ c: number }>())!.c,
+      idem: (await env.DB.prepare(`SELECT COUNT(*) AS c FROM bench_idempotency`).first<{ c: number }>())!.c,
+    });
+
+    // --- 1. 順方向（bench → task）: POST /bench, spawn, bench postMessage の各キーを POST /requirements・task postMessage で再利用 → すべて 409 ---
+    const bCreate = await jsonReq('/bench', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'cross-b-create' },
+      body: { title: 'ベンチ作成キー', initial_message: { summary: 's', body: 'b' } },
+    });
+    expect(bCreate.status).toBe(201);
+
+    const bSpawn = await jsonReq(`/bench/${baseBenchId}/spawn-requirement`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'cross-b-spawn' },
+      body: { title: '切り出しキー', initial_message: { summary: 's', body: 'b' } },
+    });
+    expect(bSpawn.status).toBe(201);
+
+    const bMsg = await jsonReq(`/bench/${baseBenchId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'cross-b-msg' },
+      body: { summary: 'ベンチ発言キー', body: 'b' },
+    });
+    expect(bMsg.status).toBe(201);
+
+    const beforeForwardConflicts = await countRows();
+    for (const key of ['cross-b-create', 'cross-b-spawn', 'cross-b-msg']) {
+      const reqConflict = await jsonReq('/requirements', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': key },
+        body: { title: `衝突要件 ${key}`, initial_message: { summary: 's', body: 'b' } },
+      });
+      expect(reqConflict.status).toBe(409);
+      expect(reqConflict.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      const msgConflict = await jsonReq(`/requirements/${baseTaskId}/messages`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': key },
+        body: { summary: `衝突メッセージ ${key}`, body: 'b' },
+      });
+      expect(msgConflict.status).toBe(409);
+      expect(msgConflict.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    }
+    expect(await countRows()).toEqual(beforeForwardConflicts);
+
+    // --- 2. 逆方向（task → bench）: POST /requirements, task postMessage の各キーを POST /bench・spawn・bench postMessage で再利用 → すべて 409 ---
+    const tCreate = await jsonReq('/requirements', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'cross-t-create' },
+      body: { title: '通常タスク作成キー', initial_message: { summary: 's', body: 'b' } },
+    });
+    expect(tCreate.status).toBe(201);
+
+    const tMsg = await jsonReq(`/requirements/${baseTaskId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'cross-t-msg' },
+      body: { summary: '通常タスク発言キー', body: 'b' },
+    });
+    expect(tMsg.status).toBe(201);
+
+    const beforeReverseConflicts = await countRows();
+    for (const key of ['cross-t-create', 'cross-t-msg']) {
+      const benchCreateConflict = await jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': key },
+        body: { title: `逆衝突ベンチ ${key}`, initial_message: { summary: 's', body: 'b' } },
+      });
+      expect(benchCreateConflict.status).toBe(409);
+      expect(benchCreateConflict.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      const benchSpawnConflict = await jsonReq(`/bench/${baseBenchId}/spawn-requirement`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': key },
+        body: { title: `逆衝突切り出し ${key}`, initial_message: { summary: 's', body: 'b' } },
+      });
+      expect(benchSpawnConflict.status).toBe(409);
+      expect(benchSpawnConflict.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      const benchMsgConflict = await jsonReq(`/bench/${baseBenchId}/messages`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': key },
+        body: { summary: `逆衝突ベンチ発言 ${key}`, body: 'b' },
+      });
+      expect(benchMsgConflict.status).toBe(409);
+      expect(benchMsgConflict.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    }
+    expect(await countRows()).toEqual(beforeReverseConflicts);
+
+    // --- 3. 同時競合（Promise.all）: bench ↔ task 境界で同一キーを同時送信 → 厳密に 1件 201 + 1件 409、部分書込みゼロ ---
+    const raceCases: Array<{
+      name: string;
+      run: () => Promise<[{ status: number; body: any }, { status: number; body: any }]>;
+    }> = [
+      {
+        name: 'POST /bench vs POST /requirements',
+        run: () =>
+          Promise.all([
+            jsonReq('/bench', {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bcreate-vs-tcreate' },
+              body: { title: '競合ベンチ', initial_message: { summary: 's', body: 'b' } },
+            }),
+            jsonReq('/requirements', {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bcreate-vs-tcreate' },
+              body: { title: '競合タスク', initial_message: { summary: 's', body: 'b' } },
+            }),
+          ]),
+      },
+      {
+        name: 'POST /bench/:id/spawn-requirement vs POST /requirements',
+        run: () =>
+          Promise.all([
+            jsonReq(`/bench/${baseBenchId}/spawn-requirement`, {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bspawn-vs-tcreate' },
+              body: { title: '競合切り出し', initial_message: { summary: 's', body: 'b' } },
+            }),
+            jsonReq('/requirements', {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bspawn-vs-tcreate' },
+              body: { title: '競合通常タスク', initial_message: { summary: 's', body: 'b' } },
+            }),
+          ]),
+      },
+      {
+        name: 'POST /bench vs POST /requirements/:taskId/messages',
+        run: () =>
+          Promise.all([
+            jsonReq('/bench', {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bcreate-vs-tmsg' },
+              body: { title: '競合ベンチ2', initial_message: { summary: 's', body: 'b' } },
+            }),
+            jsonReq(`/requirements/${baseTaskId}/messages`, {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bcreate-vs-tmsg' },
+              body: { summary: '競合タスク発言', body: 'b' },
+            }),
+          ]),
+      },
+      {
+        name: 'POST /bench/:id/messages vs POST /requirements',
+        run: () =>
+          Promise.all([
+            jsonReq(`/bench/${baseBenchId}/messages`, {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bmsg-vs-tcreate' },
+              body: { summary: '競合ベンチ発言', body: 'b' },
+            }),
+            jsonReq('/requirements', {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bmsg-vs-tcreate' },
+              body: { title: '競合タスク3', initial_message: { summary: 's', body: 'b' } },
+            }),
+          ]),
+      },
+      {
+        name: 'POST /bench/:id/messages vs POST /requirements/:taskId/messages',
+        run: () =>
+          Promise.all([
+            jsonReq(`/bench/${baseBenchId}/messages`, {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bmsg-vs-tmsg' },
+              body: { summary: '競合ベンチ発言2', body: 'b' },
+            }),
+            jsonReq(`/requirements/${baseTaskId}/messages`, {
+              method: 'POST',
+              token: alpha.token,
+              signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+              headers: { 'Idempotency-Key': 'race-bmsg-vs-tmsg' },
+              body: { summary: '競合タスク発言2', body: 'b' },
+            }),
+          ]),
+      },
+    ];
+
+    for (const rc of raceCases) {
+      const before = await countRows();
+      const [r1, r2] = await rc.run();
+      expect([r1.status, r2.status].sort(), rc.name).toEqual([201, 409]);
+      const loser = r1.status === 409 ? r1 : r2;
+      expect(loser.body.error.code, rc.name).toBe('IDEMPOTENCY_CONFLICT');
+      const after = await countRows();
+      // 勝者1件分のみ増え、敗者の部分書込みは一切残らないこと
+      expect(after.msgs - before.msgs, rc.name).toBe(1);
+    }
+
+    // --- 4. 既存の通常 task 同士の冪等互換が完全に維持されていること ---
+    const legacyTask1 = await jsonReq('/requirements', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'legacy-task-shared-key' },
+      body: { title: '既存互換タスク', initial_message: { summary: 's', body: 'b' } },
+    });
+    expect(legacyTask1.status).toBe(201);
+    const legacyTaskId: string = legacyTask1.body.data.requirement.id;
+
+    // 同一キーで POST /requirements 再送 → 従来通り同一タスクを返す
+    const legacyTaskReplay = await jsonReq('/requirements', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'legacy-task-shared-key' },
+      body: { title: '既存互換タスク', initial_message: { summary: 's', body: 'b' } },
+    });
+    expect(legacyTaskReplay.status).toBe(201);
+    expect(legacyTaskReplay.body.data.requirement.id).toBe(legacyTaskId);
+
+    // 同一キーを通常タスクのメッセージ投稿に使う既存互換も維持
+    const legacyMsg1 = await jsonReq(`/requirements/${legacyTaskId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'legacy-task-shared-key' },
+      body: { summary: '既存互換メッセージ', body: 'b' },
+    });
+    expect(legacyMsg1.status).toBe(201);
+
+    const legacyMsgReplay = await jsonReq(`/requirements/${legacyTaskId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'legacy-task-shared-key' },
+      body: { summary: '既存互換メッセージ', body: 'b' },
+    });
+    expect(legacyMsgReplay.status).toBe(200);
+    expect(legacyMsgReplay.body.data.idempotent_replay).toBe(true);
+    expect(legacyMsgReplay.body.data.message.id).toBe(legacyMsg1.body.data.message.id);
+  });
 });

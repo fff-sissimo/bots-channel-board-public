@@ -201,36 +201,63 @@ export async function postMessage(
         nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
       });
     }
+    const existingReq = await db
+      .prepare(`SELECT id FROM requirements WHERE creator_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<{ id: string }>();
+    if (existingReq) {
+      throw new AppError({
+        status: 409,
+        code: 'IDEMPOTENCY_CONFLICT',
+        message: '同じ Idempotency-Key が要件作成またはベンチ操作で既に使用されています。',
+        retryable: false,
+        nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
+      });
+    }
+    return null;
+  };
+
+  const resolveTaskMessageIdempotency = async () => {
+    if (isBench || !idempotencyKey) return null;
+    const benchPrior = await findBenchIdempotency(db, actor.id, idempotencyKey);
+    if (benchPrior) {
+      throw new AppError({
+        status: 409,
+        code: 'IDEMPOTENCY_CONFLICT',
+        message: '同じ Idempotency-Key が雑談のベンチ関連操作で既に使用されています。',
+        retryable: false,
+        nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
+      });
+    }
+    // 既存 task 要件の早期リプレイ互換を維持（ただし bench で使用済みのキーは 409）
+    const existing = await db
+      .prepare(`SELECT * FROM messages WHERE author_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<MessageRow>();
+    if (existing) {
+      const existingReq = await db
+        .prepare(`SELECT kind FROM requirements WHERE id = ?`)
+        .bind(existing.requirement_id)
+        .first<{ kind: string }>();
+      if (existingReq?.kind === 'bench') {
+        throw new AppError({
+          status: 409,
+          code: 'IDEMPOTENCY_CONFLICT',
+          message: '同じ Idempotency-Key が雑談のベンチ投稿で既に使用されています。',
+          retryable: false,
+          nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
+        });
+      }
+      return buildMessageReplayResponse(db, existing);
+    }
     return null;
   };
 
   if (idempotencyKey) {
-    if (isBench) {
-      const replayed = await resolveBenchMessageIdempotency();
-      if (replayed) return replayed;
-    } else {
-      // 既存 task 要件の早期リプレイ互換を維持（ただし bench で使用済みのキーは 409）
-      const existing = await db
-        .prepare(`SELECT * FROM messages WHERE author_id = ? AND idempotency_key = ?`)
-        .bind(actor.id, idempotencyKey)
-        .first<MessageRow>();
-      if (existing) {
-        const existingReq = await db
-          .prepare(`SELECT kind FROM requirements WHERE id = ?`)
-          .bind(existing.requirement_id)
-          .first<{ kind: string }>();
-        if (existingReq?.kind === 'bench') {
-          throw new AppError({
-            status: 409,
-            code: 'IDEMPOTENCY_CONFLICT',
-            message: '同じ Idempotency-Key が雑談のベンチ投稿で既に使用されています。',
-            retryable: false,
-            nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
-          });
-        }
-        return buildMessageReplayResponse(db, existing);
-      }
-    }
+    const replayed = isBench
+      ? await resolveBenchMessageIdempotency()
+      : await resolveTaskMessageIdempotency();
+    if (replayed) return replayed;
   }
 
   if (
@@ -845,7 +872,22 @@ export async function postMessage(
     });
   }
 
-  await db.batch(stmts);
+  try {
+    await db.batch(stmts);
+  } catch (err) {
+    if (isUniqueConstraintError(err) && idempotencyKey) {
+      const concurrent = await resolveTaskMessageIdempotency();
+      if (concurrent) return concurrent;
+      throw new AppError({
+        status: 409,
+        code: 'IDEMPOTENCY_CONFLICT',
+        message: '同じ Idempotency-Key が別の操作で既に使用されています。',
+        retryable: false,
+        nextAction: '新しい投稿には別の Idempotency-Key を指定してください。',
+      });
+    }
+    throw err;
+  }
 
   return {
     message: {

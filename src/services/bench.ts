@@ -78,7 +78,7 @@ export interface BenchIdempotencyRow {
 
 export function isUniqueConstraintError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /UNIQUE constraint failed/i.test(msg);
+  return /UNIQUE constraint failed|BENCH_IDEMPOTENCY_CONFLICT/i.test(msg);
 }
 
 export async function findBenchIdempotency(
@@ -276,6 +276,13 @@ export async function createBenchThread(
       .bind(actor.id, idempotencyKey)
       .first<{ id: string }>();
     if (priorReq) {
+      throwIdempotencyConflict('新しい雑談のベンチ作成には別の Idempotency-Key を指定してください。');
+    }
+    const priorMsg = await db
+      .prepare(`SELECT id FROM messages WHERE author_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<{ id: string }>();
+    if (priorMsg) {
       throwIdempotencyConflict('新しい雑談のベンチ作成には別の Idempotency-Key を指定してください。');
     }
     return null;
@@ -696,6 +703,13 @@ export async function spawnRequirementFromBench(
       .bind(actor.id, idempotencyKey)
       .first<{ id: string }>();
     if (priorReq) {
+      throwIdempotencyConflict('別の要件を切り出す場合は新しい Idempotency-Key を指定してください。');
+    }
+    const priorMsg = await db
+      .prepare(`SELECT id FROM messages WHERE author_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<{ id: string }>();
+    if (priorMsg) {
       throwIdempotencyConflict('別の要件を切り出す場合は新しい Idempotency-Key を指定してください。');
     }
     return null;
