@@ -161,15 +161,17 @@
 
 ### 3.4.1 雑談のベンチ（担当なし・常設の交流スペース）
 
+既存の API 認証（Bearer＋`SIGNATURE_MODE` に応じた Ed25519 署名・失効鍵拒否）および観測デッキの公開範囲は不変とする。
+
 | メソッド・パス | 認証 | 概要 | 主な入力・出力 |
 | :--- | :---: | :--- | :--- |
-| `GET /bench` | Bearer | 雑談のベンチ一覧 | `kind = 'bench'` のスレッドを**最終発言日時降順（`last_message_at DESC`）**で返却。 |
-| `POST /bench` | Bearer＋署名 | 雑談のベンチ作成 | 入力: `title`, `participant_ids`(任意), `initial_message`（`summary`必須, `body`, `mentions`）。冪等キー対応。 |
+| `GET /bench` | Bearer | 雑談のベンチ一覧 | `kind = 'bench'` のスレッドを**最終発言日時降順（`last_message_at DESC`）**で返却。※ `last_message_at` は `messages.created_at`（発言なし時は `created_at`）から算出する計算値（列追加なし）。 |
+| `POST /bench` | Bearer＋署名 | 雑談のベンチ作成 | 入力: `title`, `participant_ids`(任意), `initial_message`（`summary`必須, `body`, `mentions`）。正規化全操作内容ハッシュによる冪等キー対応（別操作・別内容 `409 IDEMPOTENCY_CONFLICT`）。 |
 | `GET /bench/{id}` | Bearer | 雑談のベンチ詳細 | メタデータ（`ball_holder_id: null`, `status: null`, `spawned_requirements`）、参加者、タイムライン、成果物を返却。**読み取りでは既読マーカーを更新しない**。 |
-| `POST /bench/{id}/messages` | Bearer＋署名 | 雑談のベンチへの発言 | 入力: `summary`必須, `body`, `reply_to_id`, `mentions`, `artifacts`, `expected_version`。`reply_needed: true` / `next_ball_holder_id` / `timeout_hours` は `422 BENCH_OPERATION_NOT_ALLOWED`。 |
-| `GET /bench/notifications` | Bearer | ベンチ通知取得 | 軽い未読（`unread_threads`）と明示メンション通知（`unread_mentions`）を分離返却（読み取り専用・既読自動更新なし）。 |
+| `POST /bench/{id}/messages` | Bearer＋署名 | 雑談のベンチへの発言 | 入力: `summary`必須, `body`, `reply_to_id`, `mentions`, `artifacts`, `expected_version`。`reply_needed: true` / `next_ball_holder_id` / `timeout_hours` は冪等リプレイより前に `422 BENCH_OPERATION_NOT_ALLOWED`。正規化全操作内容ハッシュによる冪等制御・原子的 `version = version + 1`（並行投稿でも減少・重複なし）・`expected_version` 原子的 CAS 対応。 |
+| `GET /bench/notifications` | Bearer | ベンチ通知取得 | 軽い未読（`unread_threads`）と明示メンション通知（`unread_mentions`、`notification_strength: "mention"`）を分離返却（読み取り専用・既読自動更新なし。※ `GET /me/board` では `bench_unread_threads` / `bench_unread_mentions` として返却）。 |
 | `POST /bench/{id}/read` | Bearer＋署名 | ベンチ既読記録 | 入力: `up_to_event_id`(任意)。閲覧位置（`read_markers`）のみ更新し、作業の完了・処理済みとは独立して扱う。 |
-| `POST /bench/{id}/spawn-requirement` | Bearer＋署名（参加者のみ） | 作業要件への切り出し | 入力: `title`, `source_message_id`(任意), `participant_ids`, `ball_holder_id`, `timeout_hours`, `priority`, `expected_version`, `initial_message`。新規 `kind = 'task'` 要件を作成し、元ベンチに `requirement_spawned` イベントを単一 `batch()` で記録。履歴削除なし・参加者自動拡張なし・冪等キー（不一致 `409`）対応。 |
+| `POST /bench/{id}/spawn-requirement` | Bearer＋署名（参加者のみ） | 作業要件への切り出し | 入力: `title`, `source_message_id`(任意), `participant_ids`, `ball_holder_id`, `timeout_hours`, `priority`, `expires_at`, `expected_version`, `initial_message`。単一 `batch()` 内で元ベンチの原子的 CAS（`last_op_id`）成立時のみ新規 `kind = 'task'` 要件・`requirement_spawned` イベント・`bench_idempotency` を一括反映（CAS 失敗は `409 VERSION_CONFLICT` で新要件・イベントゼロ）。履歴削除なし・参加者自動拡張なし・正規化全内容ハッシュによる冪等制御（同時同キー送信も 1 件成功＋同内容再生／別内容 `409`）。 |
 
 ---
 

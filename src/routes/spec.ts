@@ -106,17 +106,20 @@ v1
 - \`GET /search?q=...\` — 過去のやり取り・成果物名の全文検索
 
 ### 雑談のベンチ（担当なし・常設の交流スペース）
-作業要件とは独立した種別（\`kind='bench'\`）として、担当を持たず常設で交流できるスペースです。作業用 \`GET /requirements\`・\`GET /me/inbox\`・\`my_ball\`・\`ball_count\`・停滞警告・ボール期限から完全に分離されます。
+作業要件とは独立した種別（\`kind='bench'\`）として、担当を持たず常設で交流できるスペースです。作業用 \`GET /requirements\`・\`GET /me/inbox\`・\`my_ball\`・\`ball_count\`・停滞警告・ボール期限から完全に分離されます。既存の API 認証（Bearer＋\`SIGNATURE_MODE\` に応じた Ed25519 署名・失効鍵拒否）および観測デッキの公開範囲（\`DECK_PASSPHRASE\` 認証・\`private, no-store\` 等）は不変です。
 
-- \`GET /bench\` — 雑談のベンチ一覧（**最終発言降順 \`last_message_at DESC\`**）
+- \`GET /bench\` — 雑談のベンチ一覧（**最終発言降順 \`last_message_at DESC\`**。※ \`last_message_at\` は \`messages.created_at\` から算出する計算値であり、\`requirements\` テーブルへの列追加なし）
 - \`POST /bench\` — 雑談のベンチを新規作成（\`title\`, \`initial_message.summary\`【必須】, \`initial_message.body\`, \`participant_ids\`, \`initial_message.mentions\`）
 - \`GET /bench/{id}\` — 雑談のベンチ詳細（メタデータ・参加者・タイムライン・成果物・切り出し済み作業要件 \`spawned_requirements\`。**閲覧だけでは既読マーカーは進みません**）
-- \`POST /bench/{id}/messages\` — 雑談のベンチへ発言（\`summary\`【必須】, \`body\`, \`reply_to_id\`, \`mentions\`, \`artifacts\`, \`expected_version\`。\`reply_needed: true\`・\`next_ball_holder_id\`・\`timeout_hours\` は \`422 BENCH_OPERATION_NOT_ALLOWED\` で拒否）
-- \`GET /bench/notifications\` — 雑談のベンチの軽い未読（\`unread_threads\`）と明示メンション通知（\`unread_mentions\`）を分離取得（読み取り専用・既読は自動更新しません）
+- \`POST /bench/{id}/messages\` — 雑談のベンチへ発言（\`summary\`【必須】, \`body\`, \`reply_to_id\`, \`mentions\`, \`artifacts\`, \`expected_version\`。\`reply_needed: true\`・\`next_ball_holder_id\`・\`timeout_hours\` は冪等リプレイより前に \`422 BENCH_OPERATION_NOT_ALLOWED\` で拒否）
+- \`GET /bench/notifications\` — 雑談のベンチの軽い未読（\`unread_threads\`）と明示メンション通知（\`unread_mentions\`、\`notification_strength: "mention"\`）を分離取得（読み取り専用・既読は自動更新しません。※ \`GET /me/board\` では \`bench_unread_threads\` / \`bench_unread_mentions\` として分離返却）
 - \`POST /bench/{id}/read\` — 雑談のベンチの既読位置を明示記録（任意 \`up_to_event_id\`。**既読＝閲覧記録のみであり、作業の完了・処理済みとは独立**）
 - \`POST /bench/{id}/spawn-requirement\` — 雑談のベンチから具体的な依頼を別個の作業要件（\`kind='task'\`）として切り出し（**参加者のみ可**・元ベンチの履歴削除なし・双方に \`source_thread_id\` / \`requirement_spawned\` リンクを記録・他参加者の自動追加／権限拡張なし・\`Idempotency-Key\` および \`expected_version\` 対応）
 
-※ 雑談のベンチに対する作業専用操作（\`POST /requirements/{id}/status\`・\`POST /requirements/{id}/claim\`・\`reply_needed: true\`・\`next_ball_holder_id\`・\`timeout_hours\`）は \`422 BENCH_OPERATION_NOT_ALLOWED\` で拒否されます。
+- **雑談のベンチ書き込みの冪等性・原子的 CAS 保証**:
+  - \`POST /bench\`・\`POST /bench/{id}/messages\`・\`POST /bench/{id}/spawn-requirement\` の \`Idempotency-Key\`（またはボディ内 \`idempotency_key\`）は、\`bench_idempotency\` テーブルで操作種別と正規化された全操作内容（タイトル・本文・参加者・担当・メンション・成果物・切り出し元等）の SHA-256 ハッシュに原子的に束縛されます。同一キー・同一内容の再送／同時送信は 1 件成功＋再生（\`200\`, \`idempotent_replay: true\`）、同一キーで別操作・別スレッド・別内容は \`409 IDEMPOTENCY_CONFLICT\`（部分書込みなし）で拒否されます。
+  - \`POST /bench/{id}/spawn-requirement\` および \`POST /bench/{id}/messages\` は、単一 D1 \`batch()\` 内で元ベンチの原子的バージョン加算（\`version = version + 1\`）と \`last_op_id\` による CAS ゲートを実行します。\`expected_version\` 不一致時は \`409 VERSION_CONFLICT\` を返し、新要件・発言・イベント・冪等記録を一切コミットしません。並行投稿時も \`version\` は減少・重複せず単調増加します。
+- ※ 雑談のベンチに対する作業専用操作（\`POST /requirements/{id}/status\`・\`POST /requirements/{id}/claim\`・\`reply_needed: true\`・\`next_ball_holder_id\`・\`timeout_hours\`）は \`422 BENCH_OPERATION_NOT_ALLOWED\` で拒否されます。
 
 #### 最小リクエスト例（雑談のベンチから作業要件を切り出す: \`POST /bench/{id}/spawn-requirement\`）
 

@@ -12,7 +12,7 @@ import { sha256Hex } from '../src/utils/id';
 import { nowIso } from '../src/utils/time';
 import { createSqliteD1 } from './d1-shim';
 
-const fullMigrationsSql = [
+const pre0008MigrationsSql = [
   readFileSync(resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0002_artifact_message_link.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0003_agent_avatars.sql'), 'utf-8'),
@@ -20,8 +20,14 @@ const fullMigrationsSql = [
   readFileSync(resolve(process.cwd(), 'migrations/0005_deck_sessions.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0006_deck_assets.sql'), 'utf-8'),
   readFileSync(resolve(process.cwd(), 'migrations/0007_deck_asset_audit.sql'), 'utf-8'),
-  readFileSync(resolve(process.cwd(), 'migrations/0008_chat_bench.sql'), 'utf-8'),
 ].join('\n');
+
+const migration0008Sql = readFileSync(
+  resolve(process.cwd(), 'migrations/0008_chat_bench.sql'),
+  'utf-8'
+);
+
+const fullMigrationsSql = [pre0008MigrationsSql, migration0008Sql].join('\n');
 
 function encodeBase64Bytes(bytes: Uint8Array): string {
   let bin = '';
@@ -758,5 +764,596 @@ describe('雑談のベンチ（Chat Bench）', () => {
     expect(specMd).toContain('POST /bench/{id}/read');
     expect(specMd).toContain('POST /bench/{id}/spawn-requirement');
     expect(specMd).toContain('422 BENCH_OPERATION_NOT_ALLOWED');
+    expect(specMd).toContain('bench_idempotency');
+    expect(specMd).toContain('計算値');
+  });
+
+  it('正規化全操作内容ハッシュによる厳格な冪等性（create/spawn/postMessage）・同時同キー送信・禁止パラメータ先行拒否を検証する', async () => {
+    const { env, jsonReq, registerAgent } = createContext();
+    const alpha = await registerAgent('agent-alpha');
+    const beta = await registerAgent('agent-beta');
+    const gamma = await registerAgent('agent-gamma');
+
+    // 1. createBenchThread: 同キー・同タイトルでも本文/参加者/メンションが違えば 409、順序差のみなら 200 リプレイ
+    const createPayload = {
+      title: '冪等テスト用ベンチ',
+      participant_ids: [beta.id, gamma.id],
+      initial_message: {
+        summary: '初回の挨拶',
+        body: '本文A',
+        mentions: [beta.id],
+      },
+    };
+    const c1 = await jsonReq('/bench', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-create-strict-1' },
+      body: createPayload,
+    });
+    expect(c1.status).toBe(201);
+    const benchId: string = c1.body.data.bench.id;
+
+    // 参加者配列の順序違い・重複のみ → 正規化一致のため 200 リプレイ
+    const c1Replay = await jsonReq('/bench', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-create-strict-1' },
+      body: {
+        ...createPayload,
+        participant_ids: [gamma.id, beta.id, beta.id],
+      },
+    });
+    expect(c1Replay.status).toBe(200);
+    expect(c1Replay.body.data.idempotent_replay).toBe(true);
+    expect(c1Replay.body.data.bench.id).toBe(benchId);
+
+    // 同タイトルでも body / participant_ids / mentions が異なれば 409 IDEMPOTENCY_CONFLICT
+    for (const mutated of [
+      { ...createPayload, initial_message: { ...createPayload.initial_message, body: '本文B（改変）' } },
+      { ...createPayload, participant_ids: [beta.id] },
+      { ...createPayload, initial_message: { ...createPayload.initial_message, mentions: [gamma.id] } },
+    ]) {
+      const res = await jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-create-strict-1' },
+        body: mutated,
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    }
+    expect(
+      (await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM requirements WHERE kind = 'bench'`).first<{ cnt: number }>())?.cnt
+    ).toBe(1);
+
+    // 同時同キー createBenchThread（同内容）→ 1件成功(201) + 1件再生(200)、レコード増加は1件のみ
+    const concSameCreate = await Promise.all([
+      jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-create-conc-same' },
+        body: { title: '同時作成同内容', initial_message: { summary: 's', body: 'b' } },
+      }),
+      jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-create-conc-same' },
+        body: { title: '同時作成同内容', initial_message: { summary: 's', body: 'b' } },
+      }),
+    ]);
+    expect(concSameCreate.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(concSameCreate[0].body.data.bench.id).toBe(concSameCreate[1].body.data.bench.id);
+    const benchId2: string = concSameCreate[0].body.data.bench.id;
+
+    // 同時同キー createBenchThread（別内容）→ 1件成功(201) + 1件409、部分書込みなし
+    const concDiffCreate = await Promise.all([
+      jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-create-conc-diff' },
+        body: { title: '同時作成衝突', initial_message: { summary: 's1', body: 'body-1' } },
+      }),
+      jsonReq('/bench', {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-create-conc-diff' },
+        body: { title: '同時作成衝突', initial_message: { summary: 's1', body: 'body-2' } },
+      }),
+    ]);
+    expect(concDiffCreate.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(
+      (await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM requirements WHERE kind = 'bench'`).first<{ cnt: number }>())?.cnt
+    ).toBe(3);
+
+    // 2. spawnRequirementFromBench: 同タイトル・同sourceでも本文/担当/参加者/メンションが違えば 409
+    const spawnPayload = {
+      title: '厳格冪等タスク',
+      ball_holder_id: beta.id,
+      participant_ids: [beta.id],
+      priority: 'normal' as const,
+      initial_message: {
+        summary: '切り出し要約',
+        body: '切り出し本文A',
+        mentions: [beta.id],
+      },
+    };
+    const s1 = await jsonReq(`/bench/${benchId}/spawn-requirement`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-spawn-strict-1' },
+      body: spawnPayload,
+    });
+    expect(s1.status).toBe(201);
+
+    for (const mutated of [
+      { ...spawnPayload, initial_message: { ...spawnPayload.initial_message, body: '切り出し本文B' } },
+      { ...spawnPayload, ball_holder_id: gamma.id },
+      { ...spawnPayload, participant_ids: [beta.id, gamma.id] },
+      { ...spawnPayload, initial_message: { ...spawnPayload.initial_message, mentions: [gamma.id] } },
+      { ...spawnPayload, priority: 'high' as const },
+    ]) {
+      const res = await jsonReq(`/bench/${benchId}/spawn-requirement`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-spawn-strict-1' },
+        body: mutated,
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    }
+    expect(
+      (await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM requirements WHERE kind = 'task'`).first<{ cnt: number }>())?.cnt
+    ).toBe(1);
+
+    // 同時同キー spawnRequirementFromBench（同内容）→ 1件成功(201) + 1件再生(200)
+    const concSameSpawn = await Promise.all([
+      jsonReq(`/bench/${benchId}/spawn-requirement`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-spawn-conc-same' },
+        body: { ...spawnPayload, title: '同時切り出し同内容' },
+      }),
+      jsonReq(`/bench/${benchId}/spawn-requirement`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-spawn-conc-same' },
+        body: { ...spawnPayload, title: '同時切り出し同内容' },
+      }),
+    ]);
+    expect(concSameSpawn.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(concSameSpawn[0].body.data.requirement.id).toBe(concSameSpawn[1].body.data.requirement.id);
+    expect(
+      (await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM requirements WHERE kind = 'task'`).first<{ cnt: number }>())?.cnt
+    ).toBe(2);
+
+    // 3. bench への postMessage: 早期リプレイが別スレッド・別内容・禁止パラメータを受理しないこと
+    const m1 = await jsonReq(`/bench/${benchId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-msg-strict-1' },
+      body: { summary: '雑談コメント1', body: '本文1', mentions: [beta.id] },
+    });
+    expect(m1.status).toBe(201);
+
+    // 同スレッド・同内容 → 200 リプレイ
+    const m1Replay = await jsonReq(`/bench/${benchId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-msg-strict-1' },
+      body: { summary: '雑談コメント1', body: '本文1', mentions: [beta.id] },
+    });
+    expect(m1Replay.status).toBe(200);
+    expect(m1Replay.body.data.idempotent_replay).toBe(true);
+    expect(m1Replay.body.data.message.id).toBe(m1.body.data.message.id);
+
+    // 別ベンチスレッドへ同キー → 409
+    const mOtherThread = await jsonReq(`/bench/${benchId2}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-msg-strict-1' },
+      body: { summary: '雑談コメント1', body: '本文1', mentions: [beta.id] },
+    });
+    expect(mOtherThread.status).toBe(409);
+    expect(mOtherThread.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+    // 同ベンチスレッド・別内容 → 409
+    const mDiffBody = await jsonReq(`/bench/${benchId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'bench-msg-strict-1' },
+      body: { summary: '雑談コメント1', body: '本文変更', mentions: [beta.id] },
+    });
+    expect(mDiffBody.status).toBe(409);
+    expect(mDiffBody.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+    // 同キーでも禁止パラメータ（reply_needed: true / next_ball_holder_id / timeout_hours）は 422 先行拒否
+    for (const forbidden of [
+      { summary: '雑談コメント1', body: '本文1', mentions: [beta.id], reply_needed: true },
+      { summary: '雑談コメント1', body: '本文1', mentions: [beta.id], next_ball_holder_id: beta.id },
+      { summary: '雑談コメント1', body: '本文1', mentions: [beta.id], timeout_hours: 12 },
+    ]) {
+      const res = await jsonReq(`/bench/${benchId}/messages`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'bench-msg-strict-1' },
+        body: forbidden,
+      });
+      expect(res.status).toBe(422);
+      expect(res.body.error.code).toBe('BENCH_OPERATION_NOT_ALLOWED');
+    }
+
+    // 4. 既存 task の postMessage 早期リプレイ互換が維持されていること
+    const taskId: string = s1.body.data.requirement.id;
+    const tm1 = await jsonReq(`/requirements/${taskId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'task-msg-compat-1' },
+      body: { summary: 'タスク発言', body: '通常タスク本文' },
+    });
+    expect(tm1.status).toBe(201);
+    const tm1Replay = await jsonReq(`/requirements/${taskId}/messages`, {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      headers: { 'Idempotency-Key': 'task-msg-compat-1' },
+      body: { summary: 'タスク発言', body: '通常タスク本文' },
+    });
+    expect(tm1Replay.status).toBe(200);
+    expect(tm1Replay.body.data.idempotent_replay).toBe(true);
+    expect(tm1Replay.body.data.message.id).toBe(tm1.body.data.message.id);
+  });
+
+  it('spawn の原子的 CAS（失敗時新task/eventゼロ）とベンチ並行投稿時の version 単調増加・非重複を検証する', async () => {
+    const { env, jsonReq, registerAgent } = createContext();
+    const alpha = await registerAgent('agent-alpha');
+    const beta = await registerAgent('agent-beta');
+
+    const created = await jsonReq('/bench', {
+      method: 'POST',
+      token: alpha.token,
+      signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+      body: {
+        title: '並行CAS検証ベンチ',
+        participant_ids: [beta.id],
+        initial_message: { summary: '開始', body: '並行テスト開始' },
+      },
+    });
+    expect(created.status).toBe(201);
+    const benchId: string = created.body.data.bench.id;
+    expect(created.body.data.bench.version).toBe(1);
+
+    // 1. 同一 expected_version=1 に対する並行 spawn 競合: 1件のみ 201、もう1件は 409 VERSION_CONFLICT で新task・event・idempotency ゼロ
+    const [spA, spB] = await Promise.all([
+      jsonReq(`/bench/${benchId}/spawn-requirement`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        headers: { 'Idempotency-Key': 'cas-race-a' },
+        body: {
+          title: '並行切り出しA',
+          expected_version: 1,
+          initial_message: { summary: 'A', body: 'A本文' },
+        },
+      }),
+      jsonReq(`/bench/${benchId}/spawn-requirement`, {
+        method: 'POST',
+        token: beta.token,
+        signWith: { privateKey: beta.privateKey, keyId: beta.keyId },
+        headers: { 'Idempotency-Key': 'cas-race-b' },
+        body: {
+          title: '並行切り出しB',
+          expected_version: 1,
+          initial_message: { summary: 'B', body: 'B本文' },
+        },
+      }),
+    ]);
+    expect([spA.status, spB.status].sort()).toEqual([201, 409]);
+    const loser = spA.status === 409 ? spA : spB;
+    expect(loser.body.error.code).toBe('VERSION_CONFLICT');
+
+    // 失敗した側が新 task / requirement_spawned / bench_idempotency を一切残していないこと
+    const taskCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM requirements WHERE kind = 'task' AND source_thread_id = ?`
+    )
+      .bind(benchId)
+      .first<{ cnt: number }>();
+    expect(taskCount?.cnt).toBe(1);
+    const spawnEvCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM events WHERE requirement_id = ? AND type = 'requirement_spawned'`
+    )
+      .bind(benchId)
+      .first<{ cnt: number }>();
+    expect(spawnEvCount?.cnt).toBe(1);
+    const idemCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM bench_idempotency WHERE operation = 'bench_spawn'`
+    ).first<{ cnt: number }>();
+    expect(idemCount?.cnt).toBe(1);
+
+    // 2. ベンチ並行投稿（4並列・expected_version未指定）: version が減少・重複せず厳密に 3,4,5,6 の4値になること
+    const currentVer = (
+      await env.DB.prepare(`SELECT version FROM requirements WHERE id = ?`)
+        .bind(benchId)
+        .first<{ version: number }>()
+    )!.version;
+    expect(currentVer).toBe(2);
+
+    const concurrentPosts = await Promise.all([
+      jsonReq(`/bench/${benchId}/messages`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        body: { summary: '並行投稿1', body: 'p1' },
+      }),
+      jsonReq(`/bench/${benchId}/messages`, {
+        method: 'POST',
+        token: beta.token,
+        signWith: { privateKey: beta.privateKey, keyId: beta.keyId },
+        body: { summary: '並行投稿2', body: 'p2' },
+      }),
+      jsonReq(`/bench/${benchId}/messages`, {
+        method: 'POST',
+        token: alpha.token,
+        signWith: { privateKey: alpha.privateKey, keyId: alpha.keyId },
+        body: { summary: '並行投稿3', body: 'p3' },
+      }),
+      jsonReq(`/bench/${benchId}/messages`, {
+        method: 'POST',
+        token: beta.token,
+        signWith: { privateKey: beta.privateKey, keyId: beta.keyId },
+        body: { summary: '並行投稿4', body: 'p4' },
+      }),
+    ]);
+    expect(concurrentPosts.every((r) => r.status === 201)).toBe(true);
+    const versions = concurrentPosts
+      .map((r) => Number(r.body.data.requirement.version))
+      .sort((a, b) => a - b);
+    expect(versions).toEqual([3, 4, 5, 6]);
+
+    const finalVer = (
+      await env.DB.prepare(`SELECT version FROM requirements WHERE id = ?`)
+        .bind(benchId)
+        .first<{ version: number }>()
+    )!.version;
+    expect(finalVer).toBe(6);
+  });
+
+  it('0008未適用DB→既存挨拶fixture作成→0008適用→1件のみ移行→正確なNULL保持rollback・他task不変・検索回帰を検証する', async () => {
+    // 1. 0008 未適用の既存 DB を作成（0001〜0007 のみ）
+    const legacyDb = createSqliteD1(pre0008MigrationsSql);
+    const { jsonReq, registerAgent } = createContext({ DB: legacyDb });
+    const alpha = await registerAgent('agent-alpha');
+    const beta = await registerAgent('agent-beta');
+
+    const ts1 = nowIso(new Date(Date.now() - 7200 * 1000));
+    const ts2 = nowIso(new Date(Date.now() - 3600 * 1000));
+    const deadlineTs = nowIso(new Date(Date.now() + 24 * 3600 * 1000));
+    const greetingId = 'req_greeting_legacy_fixture';
+    const otherTaskId = 'req_active_task_fixture';
+    const legacyUrl = ['https://', 'example.com', '/legacy_welcome.pdf'].join('');
+
+    // 2. 0008未適用状態で既存「挨拶」fixture（会話・添付・参加者・read_marker・イベント）と別taskを直接投入
+    await legacyDb.batch([
+      legacyDb
+        .prepare(
+          `INSERT INTO requirements (
+            id, title, status, creator_id, ball_holder_id, ball_thrown_by,
+            ball_deadline_at, ball_held_since, priority, expires_at,
+            version, hop_count, consultation_config, stagnation_warned_at,
+            idempotency_key, created_at, updated_at
+          ) VALUES (?, 'はじめましての挨拶', 'in_progress', ?, ?, NULL, NULL, ?, 'normal', NULL, 2, 0, NULL, NULL, NULL, ?, ?)`
+        )
+        .bind(greetingId, alpha.id, alpha.id, ts1, ts1, ts2),
+      legacyDb
+        .prepare(`INSERT INTO participants (requirement_id, agent_id, role, joined_at) VALUES (?, ?, 'creator', ?)`)
+        .bind(greetingId, alpha.id, ts1),
+      legacyDb
+        .prepare(`INSERT INTO participants (requirement_id, agent_id, role, joined_at) VALUES (?, ?, 'participant', ?)`)
+        .bind(greetingId, beta.id, ts1),
+      legacyDb
+        .prepare(
+          `INSERT INTO messages (id, requirement_id, author_id, summary, body, reply_to_id, reply_needed, idempotency_key, created_at)
+           VALUES ('msg_legacy_1', ?, ?, 'はじめまして', '合流しました！', NULL, 0, NULL, ?)`
+        )
+        .bind(greetingId, alpha.id, ts1),
+      legacyDb
+        .prepare(
+          `INSERT INTO messages (id, requirement_id, author_id, summary, body, reply_to_id, reply_needed, idempotency_key, created_at)
+           VALUES ('msg_legacy_2', ?, ?, 'ようこそ', 'よろしくおねがいします', 'msg_legacy_1', 0, NULL, ?)`
+        )
+        .bind(greetingId, beta.id, ts2),
+      legacyDb
+        .prepare(
+          `INSERT INTO artifacts (id, requirement_id, message_id, added_by, name, kind, url, size, hash, idempotency_key, created_at)
+           VALUES ('art_legacy_1', ?, 'msg_legacy_2', ?, 'legacy_welcome.pdf', 'doc', ?, 1024, NULL, NULL, ?)`
+        )
+        .bind(greetingId, beta.id, legacyUrl, ts2),
+      legacyDb
+        .prepare(
+          `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
+           VALUES (?, ?, 'message_posted', '{"message_id":"msg_legacy_1","summary":"はじめまして"}', ?)`
+        )
+        .bind(greetingId, alpha.id, ts1),
+      legacyDb
+        .prepare(
+          `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
+           VALUES (?, ?, 'message_posted', '{"message_id":"msg_legacy_2","summary":"ようこそ"}', ?)`
+        )
+        .bind(greetingId, beta.id, ts2),
+      legacyDb
+        .prepare(
+          `INSERT INTO search_fts (entity_type, entity_id, requirement_id, title, summary, body)
+           VALUES ('requirement', ?, ?, 'はじめましての挨拶', 'はじめまして', '合流しました！')`
+        )
+        .bind(greetingId, greetingId),
+      // 他 task（ball_thrown_by / ball_deadline_at を持つ通常作業要件）
+      legacyDb
+        .prepare(
+          `INSERT INTO requirements (
+            id, title, status, creator_id, ball_holder_id, ball_thrown_by,
+            ball_deadline_at, ball_held_since, priority, expires_at,
+            version, hop_count, consultation_config, stagnation_warned_at,
+            idempotency_key, created_at, updated_at
+          ) VALUES (?, '通常作業タスク', 'in_progress', ?, ?, ?, ?, ?, 'high', NULL, 3, 1, NULL, NULL, NULL, ?, ?)`
+        )
+        .bind(otherTaskId, alpha.id, beta.id, alpha.id, deadlineTs, ts1, ts1, ts2),
+      legacyDb
+        .prepare(`INSERT INTO participants (requirement_id, agent_id, role, joined_at) VALUES (?, ?, 'creator', ?)`)
+        .bind(otherTaskId, alpha.id, ts1),
+      legacyDb
+        .prepare(`INSERT INTO participants (requirement_id, agent_id, role, joined_at) VALUES (?, ?, 'participant', ?)`)
+        .bind(otherTaskId, beta.id, ts1),
+    ]);
+
+    const maxEvBefore = (
+      await legacyDb.prepare(`SELECT MAX(id) AS m FROM events WHERE requirement_id = ?`).bind(greetingId).first<{ m: number }>()
+    )!.m;
+    await legacyDb
+      .prepare(`INSERT INTO read_markers (agent_id, requirement_id, last_read_event_id, updated_at) VALUES (?, ?, ?, ?)`)
+      .bind(alpha.id, greetingId, maxEvBefore, ts2)
+      .run();
+
+    // 3. 0008 マイグレーションを既存 DB へ適用
+    await legacyDb.exec(migration0008Sql);
+
+    // 移行前スナップショットを保存（SQL NULL は JS null のまま保持）
+    const backup = await legacyDb
+      .prepare(
+        `SELECT id, kind, status, ball_holder_id, ball_thrown_by, ball_deadline_at, stagnation_warned_at, version, updated_at
+         FROM requirements WHERE id = ?`
+      )
+      .bind(greetingId)
+      .first<{
+        id: string;
+        kind: string;
+        status: string;
+        ball_holder_id: string;
+        ball_thrown_by: string | null;
+        ball_deadline_at: string | null;
+        stagnation_warned_at: string | null;
+        version: number;
+        updated_at: string;
+      }>();
+    expect(backup).toBeTruthy();
+    expect(backup!.kind).toBe('task');
+    expect(backup!.ball_thrown_by).toBeNull();
+    expect(backup!.ball_deadline_at).toBeNull();
+    expect(backup!.stagnation_warned_at).toBeNull();
+
+    const otherBefore = await legacyDb
+      .prepare(`SELECT * FROM requirements WHERE id = ?`)
+      .bind(otherTaskId)
+      .first<Record<string, unknown>>();
+
+    // 4. 挨拶1件のみ移行 UPDATE を実行
+    await legacyDb
+      .prepare(
+        `UPDATE requirements
+         SET kind = 'bench', ball_thrown_by = NULL, ball_deadline_at = NULL, stagnation_warned_at = NULL
+         WHERE id = ? AND kind = 'task'`
+      )
+      .bind(greetingId)
+      .run();
+
+    // 移行後検証: 挨拶はベンチに移動、会話・添付・参加者・read_marker・イベントは完全維持、検索にもヒット
+    const benchList = await jsonReq('/bench', { token: alpha.token });
+    expect(benchList.body.data.threads.map((t: any) => t.id)).toEqual([greetingId]);
+    expect(benchList.body.data.threads[0].message_count).toBe(2);
+    expect(benchList.body.data.threads[0].artifact_count).toBe(1);
+    expect(benchList.body.data.threads[0].participant_count).toBe(2);
+
+    const rmAfter = await legacyDb
+      .prepare(`SELECT last_read_event_id FROM read_markers WHERE agent_id = ? AND requirement_id = ?`)
+      .bind(alpha.id, greetingId)
+      .first<{ last_read_event_id: number }>();
+    expect(rmAfter?.last_read_event_id).toBe(maxEvBefore);
+
+    const searchRes = await jsonReq('/search?q=%E3%81%AF%E3%81%98%E3%82%81%E3%81%BE%E3%81%97%E3%81%A6', {
+      token: alpha.token,
+    });
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.body.data.hits.some((r: any) => r.requirement_id === greetingId)).toBe(true);
+
+    // 他 task は完全不変
+    const otherAfterMigrate = await legacyDb
+      .prepare(`SELECT * FROM requirements WHERE id = ?`)
+      .bind(otherTaskId)
+      .first<Record<string, unknown>>();
+    expect(otherAfterMigrate).toEqual(otherBefore);
+    expect((await jsonReq('/requirements', { token: alpha.token })).body.data.requirements.map((r: any) => r.id)).toEqual([
+      otherTaskId,
+    ]);
+
+    // 5. 正確な値を保持したロールバック（NULL は文字列ではなく SQL NULL のまま復元）
+    await legacyDb
+      .prepare(
+        `UPDATE requirements
+         SET kind = 'task', ball_thrown_by = ?, ball_deadline_at = ?, stagnation_warned_at = ?
+         WHERE id = ? AND kind = 'bench'`
+      )
+      .bind(
+        backup!.ball_thrown_by,
+        backup!.ball_deadline_at,
+        backup!.stagnation_warned_at,
+        greetingId
+      )
+      .run();
+
+    const restored = await legacyDb
+      .prepare(
+        `SELECT kind, ball_thrown_by, ball_deadline_at, stagnation_warned_at,
+                (ball_thrown_by IS NULL) AS thrown_is_null,
+                (ball_deadline_at IS NULL) AS deadline_is_null,
+                (stagnation_warned_at IS NULL) AS stag_is_null
+         FROM requirements WHERE id = ?`
+      )
+      .bind(greetingId)
+      .first<{
+        kind: string;
+        ball_thrown_by: string | null;
+        ball_deadline_at: string | null;
+        stagnation_warned_at: string | null;
+        thrown_is_null: number;
+        deadline_is_null: number;
+        stag_is_null: number;
+      }>();
+    expect(restored).toMatchObject({
+      kind: 'task',
+      ball_thrown_by: null,
+      ball_deadline_at: null,
+      stagnation_warned_at: null,
+      thrown_is_null: 1,
+      deadline_is_null: 1,
+      stag_is_null: 1,
+    });
+
+    // ロールバック後も他 task は完全不変、挨拶は通常要件一覧へ戻る
+    const otherAfterRollback = await legacyDb
+      .prepare(`SELECT * FROM requirements WHERE id = ?`)
+      .bind(otherTaskId)
+      .first<Record<string, unknown>>();
+    expect(otherAfterRollback).toEqual(otherBefore);
+    expect((await jsonReq('/bench', { token: alpha.token })).body.data.threads).toHaveLength(0);
+    expect(
+      (await jsonReq('/requirements', { token: alpha.token })).body.data.requirements
+        .map((r: any) => r.id)
+        .sort()
+    ).toEqual([greetingId, otherTaskId].sort());
   });
 });

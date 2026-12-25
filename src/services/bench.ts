@@ -4,7 +4,7 @@ import type {
   RequirementPriority,
   RequirementRow,
 } from '../types';
-import { generateId } from '../utils/id';
+import { generateId, sha256Hex } from '../utils/id';
 import { AppError, getConfigNumber } from '../utils/response';
 import { addHoursIso, nowIso } from '../utils/time';
 import { assertParticipant, getRequirementDetail } from './requirements';
@@ -60,6 +60,136 @@ export interface SpawnRequirementInput {
     reply_needed?: boolean;
     mentions?: string[];
   };
+}
+
+export type BenchIdempotencyOperation =
+  | 'bench_create'
+  | 'bench_spawn'
+  | 'bench_message';
+
+export interface BenchIdempotencyRow {
+  actor_id: string;
+  idempotency_key: string;
+  operation: BenchIdempotencyOperation;
+  request_hash: string;
+  target_id: string;
+  created_at: string;
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+export async function findBenchIdempotency(
+  db: D1Database,
+  actorId: string,
+  idempotencyKey: string
+): Promise<BenchIdempotencyRow | null> {
+  return db
+    .prepare(
+      `SELECT actor_id, idempotency_key, operation, request_hash, target_id, created_at
+       FROM bench_idempotency
+       WHERE actor_id = ? AND idempotency_key = ?`
+    )
+    .bind(actorId, idempotencyKey)
+    .first<BenchIdempotencyRow>();
+}
+
+export async function computeCreateBenchHash(
+  actorId: string,
+  input: CreateBenchThreadInput,
+  normalizedParticipants: string[],
+  normalizedMentions: string[]
+): Promise<string> {
+  return sha256Hex(
+    JSON.stringify({
+      op: 'bench_create',
+      actor_id: actorId,
+      title: input.title,
+      participant_ids: normalizedParticipants,
+      initial_message: {
+        summary: input.initial_message.summary,
+        body: input.initial_message.body,
+        mentions: normalizedMentions,
+      },
+    })
+  );
+}
+
+export async function computeSpawnRequirementHash(params: {
+  actorId: string;
+  benchId: string;
+  input: SpawnRequirementInput;
+  ballHolderId: string;
+  normalizedParticipants: string[];
+  normalizedMentions: string[];
+  priority: RequirementPriority;
+  effectiveTimeoutHours: number | null;
+  replyNeeded: boolean;
+}): Promise<string> {
+  return sha256Hex(
+    JSON.stringify({
+      op: 'bench_spawn',
+      actor_id: params.actorId,
+      source_thread_id: params.benchId,
+      source_message_id: params.input.source_message_id ?? null,
+      title: params.input.title,
+      ball_holder_id: params.ballHolderId,
+      participant_ids: params.normalizedParticipants,
+      priority: params.priority,
+      timeout_hours: params.effectiveTimeoutHours,
+      expires_at: params.input.expires_at ?? null,
+      expected_version: params.input.expected_version ?? null,
+      initial_message: {
+        summary: params.input.initial_message.summary,
+        body: params.input.initial_message.body,
+        reply_needed: params.replyNeeded,
+        mentions: params.normalizedMentions,
+      },
+    })
+  );
+}
+
+export async function computeBenchMessageHash(params: {
+  actorId: string;
+  benchId: string;
+  summary: string;
+  body: string;
+  replyToId: string | null;
+  mentions: string[];
+  artifacts: Array<{
+    name: string;
+    kind: string;
+    url: string;
+    size: number | null;
+    hash: string | null;
+  }>;
+  expectedVersion: number | null;
+}): Promise<string> {
+  return sha256Hex(
+    JSON.stringify({
+      op: 'bench_message',
+      actor_id: params.actorId,
+      requirement_id: params.benchId,
+      summary: params.summary,
+      body: params.body,
+      reply_to_id: params.replyToId,
+      mentions: Array.from(new Set(params.mentions)).sort(),
+      artifacts: params.artifacts,
+      expected_version: params.expectedVersion,
+    })
+  );
+}
+
+function throwIdempotencyConflict(nextAction: string): never {
+  throw new AppError({
+    status: 409,
+    code: 'IDEMPOTENCY_CONFLICT',
+    message: '同じ Idempotency-Key が別の操作または別の内容で既に使用されています。',
+    retryable: false,
+    nextAction,
+  });
 }
 
 async function ensureAgentsExist(db: D1Database, agentIds: string[]): Promise<void> {
@@ -122,33 +252,38 @@ export async function createBenchThread(
   idempotencyKey: string | null
 ) {
   const db = env.DB;
-
-  if (idempotencyKey) {
-    const existing = await db
-      .prepare(
-        `SELECT id, kind, title FROM requirements WHERE creator_id = ? AND idempotency_key = ?`
-      )
-      .bind(actor.id, idempotencyKey)
-      .first<{ id: string; kind: string; title: string }>();
-    if (existing) {
-      if (existing.kind !== 'bench' || existing.title !== input.title) {
-        throw new AppError({
-          status: 409,
-          code: 'IDEMPOTENCY_CONFLICT',
-          message: '同じ Idempotency-Key が別の内容で既に使用されています。',
-          retryable: false,
-          nextAction: '新しい操作には別の Idempotency-Key を指定してください。',
-        });
-      }
-      const detail = await getBenchDetail(db, existing.id);
-      return { ...detail, idempotent_replay: true };
-    }
-  }
-
-  const mentions = Array.from(new Set(input.initial_message.mentions ?? []));
+  const mentions = Array.from(new Set(input.initial_message.mentions ?? [])).sort();
   const participantIds = Array.from(
     new Set([actor.id, ...(input.participant_ids ?? []), ...mentions])
-  );
+  ).sort();
+
+  const requestHash = idempotencyKey
+    ? await computeCreateBenchHash(actor.id, input, participantIds, mentions)
+    : null;
+
+  const resolveExistingCreateIdempotency = async () => {
+    if (!idempotencyKey || !requestHash) return null;
+    const prior = await findBenchIdempotency(db, actor.id, idempotencyKey);
+    if (prior) {
+      if (prior.operation !== 'bench_create' || prior.request_hash !== requestHash) {
+        throwIdempotencyConflict('新しい雑談のベンチ作成には別の Idempotency-Key を指定してください。');
+      }
+      const detail = await getBenchDetail(db, prior.target_id);
+      return { ...detail, idempotent_replay: true };
+    }
+    const priorReq = await db
+      .prepare(`SELECT id FROM requirements WHERE creator_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<{ id: string }>();
+    if (priorReq) {
+      throwIdempotencyConflict('新しい雑談のベンチ作成には別の Idempotency-Key を指定してください。');
+    }
+    return null;
+  };
+
+  const replayed = await resolveExistingCreateIdempotency();
+  if (replayed) return replayed;
+
   await ensureAgentsExist(db, participantIds);
 
   const now = new Date();
@@ -157,6 +292,18 @@ export async function createBenchThread(
   const msgId = generateId('msg');
 
   const stmts: D1PreparedStatement[] = [];
+
+  if (idempotencyKey && requestHash) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO bench_idempotency (
+            actor_id, idempotency_key, operation, request_hash, target_id, created_at
+          ) VALUES (?, ?, 'bench_create', ?, ?, ?)`
+        )
+        .bind(actor.id, idempotencyKey, requestHash, benchId, ts)
+    );
+  }
 
   // ball_holder_id はスキーマ互換（NOT NULL FK）のため creator_id を保持するが、
   // kind='bench' では API/UI/看板/パトロール上「担当なし（null）」として扱う。
@@ -255,7 +402,17 @@ export async function createBenchThread(
       .bind(benchId, benchId, input.title, input.initial_message.summary, input.initial_message.body)
   );
 
-  await db.batch(stmts);
+  try {
+    await db.batch(stmts);
+  } catch (err) {
+    if (isUniqueConstraintError(err) && idempotencyKey) {
+      const concurrentReplay = await resolveExistingCreateIdempotency();
+      if (concurrentReplay) return concurrentReplay;
+      throwIdempotencyConflict('新しい雑談のベンチ作成には別の Idempotency-Key を指定してください。');
+    }
+    throw err;
+  }
+
   const detail = await getBenchDetail(db, benchId);
   return { ...detail, idempotent_replay: false };
 }
@@ -491,46 +648,62 @@ export async function spawnRequirementFromBench(
   // 非参加者による勝手な要件切り出しを拒否
   await assertParticipant(db, benchId, actor.id);
 
-  // 冪等キーの衝突チェック（同一キー・同一payloadならリプレイ、別payloadは409）
-  if (idempotencyKey) {
-    const existing = await db
-      .prepare(
-        `SELECT id, kind, title, source_thread_id, source_message_id
-         FROM requirements
-         WHERE creator_id = ? AND idempotency_key = ?`
-      )
-      .bind(actor.id, idempotencyKey)
-      .first<{
-        id: string;
-        kind: string;
-        title: string;
-        source_thread_id: string | null;
-        source_message_id: string | null;
-      }>();
-    if (existing) {
-      const requestedSourceMsg = input.source_message_id ?? null;
-      if (
-        existing.kind !== 'task' ||
-        existing.source_thread_id !== benchId ||
-        existing.title !== input.title ||
-        (existing.source_message_id ?? null) !== requestedSourceMsg
-      ) {
-        throw new AppError({
-          status: 409,
-          code: 'IDEMPOTENCY_CONFLICT',
-          message: '同じ Idempotency-Key が別の内容で既に使用されています。',
-          retryable: false,
-          nextAction: '別の要件を切り出す場合は新しい Idempotency-Key を指定してください。',
-        });
+  // 参加者は明示指定分（＋実行者・ボール保持者・メンション先）のみ。
+  // 元ベンチの他参加者を自動追加・権限拡張しない。
+  const ballHolderId = input.ball_holder_id ?? actor.id;
+  const mentions = Array.from(new Set(input.initial_message.mentions ?? [])).sort();
+  const participantIds = Array.from(
+    new Set([actor.id, ballHolderId, ...(input.participant_ids ?? []), ...mentions])
+  ).sort();
+  const isPassed = ballHolderId !== actor.id;
+  const defaultTimeout = getConfigNumber(env, 'DEFAULT_TIMEOUT_HOURS', 24);
+  const timeoutHours = input.timeout_hours ?? defaultTimeout;
+  const effectiveTimeoutHours = isPassed ? timeoutHours : (input.timeout_hours ?? null);
+  const priority: RequirementPriority = input.priority ?? 'normal';
+  const replyNeededBool = input.initial_message.reply_needed !== false;
+  const replyNeeded = replyNeededBool ? 1 : 0;
+
+  const requestHash = idempotencyKey
+    ? await computeSpawnRequirementHash({
+        actorId: actor.id,
+        benchId,
+        input,
+        ballHolderId,
+        normalizedParticipants: participantIds,
+        normalizedMentions: mentions,
+        priority,
+        effectiveTimeoutHours,
+        replyNeeded: replyNeededBool,
+      })
+    : null;
+
+  const resolveExistingSpawnIdempotency = async () => {
+    if (!idempotencyKey || !requestHash) return null;
+    const prior = await findBenchIdempotency(db, actor.id, idempotencyKey);
+    if (prior) {
+      if (prior.operation !== 'bench_spawn' || prior.request_hash !== requestHash) {
+        throwIdempotencyConflict('別の要件を切り出す場合は新しい Idempotency-Key を指定してください。');
       }
-      const detail = await getRequirementDetail(db, existing.id);
+      const detail = await getRequirementDetail(db, prior.target_id);
       return {
         ...detail,
         source_bench_id: benchId,
         idempotent_replay: true,
       };
     }
-  }
+    const priorReq = await db
+      .prepare(`SELECT id FROM requirements WHERE creator_id = ? AND idempotency_key = ?`)
+      .bind(actor.id, idempotencyKey)
+      .first<{ id: string }>();
+    if (priorReq) {
+      throwIdempotencyConflict('別の要件を切り出す場合は新しい Idempotency-Key を指定してください。');
+    }
+    return null;
+  };
+
+  // 冪等キーの衝突チェック（同一キー・正規化全内容一致ならリプレイ、不一致は409）
+  const replayed = await resolveExistingSpawnIdempotency();
+  if (replayed) return replayed;
 
   if (
     input.expected_version !== undefined &&
@@ -547,9 +720,7 @@ export async function spawnRequirementFromBench(
 
   if (input.source_message_id) {
     const srcMsg = await db
-      .prepare(
-        `SELECT id FROM messages WHERE id = ? AND requirement_id = ?`
-      )
+      .prepare(`SELECT id FROM messages WHERE id = ? AND requirement_id = ?`)
       .bind(input.source_message_id, benchId)
       .first<{ id: string }>();
     if (!srcMsg) {
@@ -563,29 +734,56 @@ export async function spawnRequirementFromBench(
     }
   }
 
-  // 参加者は明示指定分（＋実行者・ボール保持者・メンション先）のみ。
-  // 元ベンチの他参加者を自動追加・権限拡張しない。
-  const ballHolderId = input.ball_holder_id ?? actor.id;
-  const mentions = Array.from(new Set(input.initial_message.mentions ?? []));
-  const participantIds = Array.from(
-    new Set([actor.id, ballHolderId, ...(input.participant_ids ?? []), ...mentions])
-  );
   await ensureAgentsExist(db, participantIds);
 
   const now = new Date();
   const ts = nowIso(now);
   const reqId = generateId('req');
   const msgId = generateId('msg');
+  const opId = `op_${crypto.randomUUID().replace(/-/g, '')}`;
 
-  const isPassed = ballHolderId !== actor.id;
-  const defaultTimeout = getConfigNumber(env, 'DEFAULT_TIMEOUT_HOURS', 24);
-  const timeoutHours = input.timeout_hours ?? defaultTimeout;
   const ballThrownBy = isPassed ? actor.id : null;
   const ballDeadlineAt = isPassed ? addHoursIso(now, timeoutHours) : null;
-  const priority: RequirementPriority = input.priority ?? 'normal';
-  const replyNeeded = input.initial_message.reply_needed === false ? 0 : 1;
 
   const stmts: D1PreparedStatement[] = [];
+
+  // 0. 元ベンチスレッドの原子的 CAS ゲート（expected_version 指定時は一致時のみ last_op_id を刻印）
+  if (input.expected_version !== undefined) {
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE requirements
+           SET version = version + 1, updated_at = ?, last_op_id = ?
+           WHERE id = ? AND kind = 'bench' AND version = ?`
+        )
+        .bind(ts, opId, benchId, input.expected_version)
+    );
+  } else {
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE requirements
+           SET version = version + 1, updated_at = ?, last_op_id = ?
+           WHERE id = ? AND kind = 'bench'`
+        )
+        .bind(ts, opId, benchId)
+    );
+  }
+
+  // 以下すべての書込みは last_op_id 刻印成功（CAS成立）時のみ実行される
+  if (idempotencyKey && requestHash) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO bench_idempotency (
+            actor_id, idempotency_key, operation, request_hash, target_id, created_at
+          )
+          SELECT ?, ?, 'bench_spawn', ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
+        )
+        .bind(actor.id, idempotencyKey, requestHash, reqId, ts, benchId, opId)
+    );
+  }
 
   stmts.push(
     db
@@ -595,7 +793,9 @@ export async function spawnRequirementFromBench(
           ball_deadline_at, ball_held_since, priority, expires_at,
           version, hop_count, consultation_config, stagnation_warned_at,
           source_thread_id, source_message_id, idempotency_key, created_at, updated_at
-        ) VALUES (?, 'task', ?, 'requested', ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?, ?, ?, ?)`
+        )
+        SELECT ?, 'task', ?, 'requested', ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
       .bind(
         reqId,
@@ -612,7 +812,9 @@ export async function spawnRequirementFromBench(
         input.source_message_id ?? null,
         idempotencyKey,
         ts,
-        ts
+        ts,
+        benchId,
+        opId
       )
   );
 
@@ -622,9 +824,10 @@ export async function spawnRequirementFromBench(
       db
         .prepare(
           `INSERT INTO participants (requirement_id, agent_id, role, joined_at)
-           VALUES (?, ?, ?, ?)`
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
         )
-        .bind(reqId, pid, role, ts)
+        .bind(reqId, pid, role, ts, benchId, opId)
     );
   }
 
@@ -633,7 +836,9 @@ export async function spawnRequirementFromBench(
       .prepare(
         `INSERT INTO messages (
           id, requirement_id, author_id, summary, body, reply_to_id, reply_needed, idempotency_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?)`
+        )
+        SELECT ?, ?, ?, ?, ?, NULL, ?, NULL, ?
+        WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
       .bind(
         msgId,
@@ -642,15 +847,21 @@ export async function spawnRequirementFromBench(
         input.initial_message.summary,
         input.initial_message.body,
         replyNeeded,
-        ts
+        ts,
+        benchId,
+        opId
       )
   );
 
   for (const mid of mentions) {
     stmts.push(
       db
-        .prepare(`INSERT INTO mentions (message_id, agent_id) VALUES (?, ?)`)
-        .bind(msgId, mid)
+        .prepare(
+          `INSERT INTO mentions (message_id, agent_id)
+           SELECT ?, ?
+           WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
+        )
+        .bind(msgId, mid, benchId, opId)
     );
   }
 
@@ -658,7 +869,8 @@ export async function spawnRequirementFromBench(
     db
       .prepare(
         `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
-         VALUES (?, ?, 'requirement_created', ?, ?)`
+         SELECT ?, ?, 'requirement_created', ?, ?
+         WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
       .bind(
         reqId,
@@ -671,7 +883,9 @@ export async function spawnRequirementFromBench(
           source_thread_id: benchId,
           source_message_id: input.source_message_id ?? null,
         }),
-        ts
+        ts,
+        benchId,
+        opId
       )
   );
 
@@ -679,7 +893,8 @@ export async function spawnRequirementFromBench(
     db
       .prepare(
         `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
-         VALUES (?, ?, 'message_posted', ?, ?)`
+         SELECT ?, ?, 'message_posted', ?, ?
+         WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
       .bind(
         reqId,
@@ -687,10 +902,12 @@ export async function spawnRequirementFromBench(
         JSON.stringify({
           message_id: msgId,
           summary: input.initial_message.summary,
-          reply_needed: replyNeeded === 1,
+          reply_needed: replyNeededBool,
           mentions,
         }),
-        ts
+        ts,
+        benchId,
+        opId
       )
   );
 
@@ -699,7 +916,8 @@ export async function spawnRequirementFromBench(
       db
         .prepare(
           `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
-           VALUES (?, ?, 'ball_passed', ?, ?)`
+           SELECT ?, ?, 'ball_passed', ?, ?
+           WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
         )
         .bind(
           reqId,
@@ -710,25 +928,19 @@ export async function spawnRequirementFromBench(
             deadline_at: ballDeadlineAt,
             message_id: msgId,
           }),
-          ts
+          ts,
+          benchId,
+          opId
         )
     );
   }
-
-  // 元ベンチスレッドに履歴を削除せずリンクイベントを残し、バージョンを更新
-  stmts.push(
-    db
-      .prepare(
-        `UPDATE requirements SET version = version + 1, updated_at = ? WHERE id = ? AND version = ?`
-      )
-      .bind(ts, benchId, bench.version)
-  );
 
   stmts.push(
     db
       .prepare(
         `INSERT INTO events (requirement_id, actor_id, type, payload, created_at)
-         VALUES (?, ?, 'requirement_spawned', ?, ?)`
+         SELECT ?, ?, 'requirement_spawned', ?, ?
+         WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
       .bind(
         benchId,
@@ -741,7 +953,9 @@ export async function spawnRequirementFromBench(
           summary: input.initial_message.summary,
           url: `/deck/requirements/${reqId}`,
         }),
-        ts
+        ts,
+        benchId,
+        opId
       )
   );
 
@@ -749,12 +963,50 @@ export async function spawnRequirementFromBench(
     db
       .prepare(
         `INSERT INTO search_fts (entity_type, entity_id, requirement_id, title, summary, body)
-         VALUES ('requirement', ?, ?, ?, ?, ?)`
+         SELECT 'requirement', ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM requirements WHERE id = ? AND last_op_id = ?)`
       )
-      .bind(reqId, reqId, input.title, input.initial_message.summary, input.initial_message.body)
+      .bind(
+        reqId,
+        reqId,
+        input.title,
+        input.initial_message.summary,
+        input.initial_message.body,
+        benchId,
+        opId
+      )
   );
 
-  await db.batch(stmts);
+  let batchResults: D1Result<unknown>[];
+  try {
+    batchResults = await db.batch(stmts);
+  } catch (err) {
+    if (isUniqueConstraintError(err) && idempotencyKey) {
+      const concurrentReplay = await resolveExistingSpawnIdempotency();
+      if (concurrentReplay) return concurrentReplay;
+      throwIdempotencyConflict('別の要件を切り出す場合は新しい Idempotency-Key を指定してください。');
+    }
+    throw err;
+  }
+
+  if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
+    if (idempotencyKey) {
+      const concurrentReplay = await resolveExistingSpawnIdempotency();
+      if (concurrentReplay) return concurrentReplay;
+    }
+    const latest = await db
+      .prepare(`SELECT version FROM requirements WHERE id = ?`)
+      .bind(benchId)
+      .first<{ version: number }>();
+    throw new AppError({
+      status: 409,
+      code: 'VERSION_CONFLICT',
+      message: `雑談のベンチのバージョンが衝突しました（指定: ${input.expected_version ?? bench.version}, 最新: ${latest?.version ?? bench.version}）。`,
+      retryable: true,
+      nextAction: `GET /bench/${benchId} で最新状態を確認してから再実行してください。`,
+    });
+  }
+
   const detail = await getRequirementDetail(db, reqId);
   return {
     ...detail,

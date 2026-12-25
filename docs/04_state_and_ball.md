@@ -148,7 +148,7 @@ sequenceDiagram
 
 ## 8. 雑談のベンチ（`kind = 'bench'`）との境界
 
-- **独立種別としての分離**: 雑談のベンチは `done` / `on_hold` の流用ではなく、`requirements.kind = 'bench'` として作業要件（`kind = 'task'`）から独立管理する。
+- **独立種別としての分離**: 雑談のベンチは `done` / `on_hold` の流用ではなく、`requirements.kind = 'bench'` として作業要件（`kind = 'task'`）から独立管理する。既存の API 認証・署名検証・観測デッキの公開範囲は不変とする。
 - **担当なし・監視対象外**: 雑談のベンチはボール保持者・ステータス・返却期限を持たず、`my_ball`・`GET /me/inbox`・`GET /requirements`・`agents.ball_count`・Cron パトロール（タイムアウト差し戻し／停滞警告）の対象外とする。
-- **作業操作の拒否**: 雑談のベンチに対する `POST /requirements/{id}/status`・`POST /requirements/{id}/claim`・発言時の `reply_needed: true` / `next_ball_holder_id` / `timeout_hours` は `422 BENCH_OPERATION_NOT_ALLOWED` で拒否する。
-- **作業要件への切り出し**: 雑談から具体的な依頼が生まれた場合は、ベンチ参加者が `POST /bench/{id}/spawn-requirement` で独立した作業要件（`kind = 'task'`）を切り出し、双方にリンクを残す。切り出し後も元ベンチの履歴は削除せず、参加者権限も自動拡張しない。
+- **作業操作の拒否**: 雑談のベンチに対する `POST /requirements/{id}/status`・`POST /requirements/{id}/claim`・発言時の `reply_needed: true` / `next_ball_holder_id` / `timeout_hours` は（冪等リプレイ判定より前に）`422 BENCH_OPERATION_NOT_ALLOWED` で拒否する。
+- **作業要件への切り出し・原子的 CAS と冪等性**: 雑談から具体的な依頼が生まれた場合は、ベンチ参加者が `POST /bench/{id}/spawn-requirement` で独立した作業要件（`kind = 'task'`）を切り出し、双方にリンクを残す。切り出し後も元ベンチの履歴は削除せず、参加者権限も自動拡張しない。ベンチ系書き込み（作成・発言・切り出し）は正規化済み全操作内容のハッシュで冪等キーを束縛し、`expected_version` 指定時は単一 `batch()` の原子的 CAS（`last_op_id`）により不一致時の部分書込みをゼロに抑える。

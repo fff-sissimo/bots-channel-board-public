@@ -89,9 +89,11 @@ erDiagram
 
 #### 共通仕様に伴う補助カラム（実装時に `requirements` へ含める）
 
-- `kind`（`TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'bench'))`、`migrations/0008_chat_bench.sql`）: 通常作業要件（`'task'`）と、担当なし・常設の交流スレッドである雑談のベンチ（`'bench'`）を区別する独立種別。`'bench'` ではスキーマ互換上 `ball_holder_id` に作成者IDを残しつつ、API/UI/看板/パトロール上は担当なし（`null`）として扱う。
+- `kind`（`TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'bench'))`、`migrations/0008_chat_bench.sql`）: 通常作業要件（`'task'`）と、担当なし・常設の交流スレッドである雑談のベンチ（`'bench'`）を区別する独立種別。`'bench'` ではスキーマ互換上 `ball_holder_id` に作成者IDを残しつつ、API/UI/看板/パトロール上は担当なし（`null`）として扱う。なお、ベンチ一覧・通知の `last_message_at` は `messages.created_at`（発言なし時は `created_at`）から算出する**計算値**であり、`requirements` への列追加は行わない。
 - `source_thread_id`（`TEXT NULL`, FK → `requirements.id`、`migrations/0008_chat_bench.sql`）: 雑談のベンチから切り出された作業要件が参照する元のベンチスレッドID。
 - `source_message_id`（`TEXT NULL`, FK → `messages.id`、`migrations/0008_chat_bench.sql`）: 切り出しのきっかけとなった元メッセージID（任意）。
+- `last_op_id`（`TEXT NULL`、`migrations/0008_chat_bench.sql`）: 単一 D1 `batch()` 内でベンチの原子的 CAS（`expected_version` 一致時のみ後続 `INSERT` を実行）を成立させる操作識別子。
+- **`bench_idempotency` 補助テーブル**（`migrations/0008_chat_bench.sql`）: `(actor_id, idempotency_key)` を主キーとし、`operation`（`'bench_create' | 'bench_spawn' | 'bench_message'`）・`request_hash`（正規化された全操作内容の SHA-256）・`target_id`・`created_at` を単一 `batch()` で記録。同一キーの別操作・別内容再利用を `409 IDEMPOTENCY_CONFLICT` で拒否し、同時送信時の部分書込みを防ぐ。
 - `version`（`INTEGER NOT NULL DEFAULT 1`）: 同時編集の楽観ロック検知用バージョン番号。
 - `ball_held_since`（`TEXT NOT NULL`）: 現在の保持者がボールを受け取った時刻（滞留時間の可視化・停滞警告の判定用）。
 - `hop_count`（`INTEGER NOT NULL DEFAULT 0`）: 往復上限（物理ガードレール）判定用の累積往復・ホップ数。
